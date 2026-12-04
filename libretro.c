@@ -216,6 +216,32 @@ static void deint_set_type(unsigned dt)
 #endif
 }
 
+/* History for the deinterlacers in use, sized for the largest picture at
+ * this output scale (a sub-row's view is the surface's width; @release
+ * frees it all).  Called at load, once out_scale is known, and after the
+ * options change: never per frame, since Deinterlacer_Process allocates
+ * nothing. */
+static void deint_reserve(bool release)
+{
+   const int32_t w = release ? 0
+      : (int32_t)(MEDNAFEN_CORE_GEOMETRY_MAX_W * out_scale);
+   const int32_t h = MEDNAFEN_CORE_GEOMETRY_MAX_H;
+   bool          ok;
+
+   ok = Deinterlacer_Reserve(&deint, w, h);
+#ifdef HAVE_VDP1_HWR
+   {
+      unsigned i;
+      for (i = 0; i < sizeof(deint_sub) / sizeof(deint_sub[0]); i++)
+         ok = Deinterlacer_Reserve(&deint_sub[i],
+               (i + 1 < out_scale) ? w : 0, h) && ok;
+   }
+#endif
+   if (!ok)
+      log_cb(RETRO_LOG_WARN, "Not enough memory for the deinterlacer's history; "
+            "interlaced pictures will be shown as by Weave or Bob (Offset).\n");
+}
+
 static void deint_clear_state(void)
 {
    Deinterlacer_ClearState(&deint);
@@ -793,6 +819,8 @@ static void check_variables(bool startup)
          deint_set_type(DEINT_BOB_OFFSET);
       else if (strcmp(var.value, "fastmad") == 0)
          deint_set_type(DEINT_FASTMAD);
+      else if (strcmp(var.value, "adaptive") == 0)
+         deint_set_type(DEINT_ADAPTIVE);
       else if (off || progressive)
          deint_set_type(DEINT_OFF);
       else
@@ -1479,6 +1507,7 @@ bool retro_load_game(const struct retro_game_info *info)
 
 #ifdef NEED_DEINTERLACER
    PrevInterlaced = false;
+   deint_reserve(false);
    deint_clear_state();
 #endif
 
@@ -1545,6 +1574,11 @@ void retro_unload_game(void)
 
    disc_cleanup();
 
+#ifdef NEED_DEINTERLACER
+   /* The next game may have another output scale. */
+   deint_reserve(true);
+#endif
+
    retro_cd_base_directory[0] = '\0';
    retro_cd_path[0]           = '\0';
    retro_cd_base_name[0]      = '\0';
@@ -1584,8 +1618,8 @@ static bool current_frame_is_sim = false;
  * both rows of a pair), Bob (the field alone, folded into the loan's
  * consecutive rows by the surface, so the deinterlacer copies nothing)
  * and Bob (Offset) (the deinterlacer fills the other rows from this
- * field, in the loan). Weave and FastMAD show the previous frame's
- * field as well, which only the core's own surface keeps, so those
+ * field, in the loan). Weave, FastMAD and Adaptive show the previous
+ * frame's field as well, which only the core's own surface keeps, so those
  * render into surf as before. A loan is made for the interlace state
  * the previous frame settled on; a frame that switches is duped.
  *
@@ -1684,7 +1718,12 @@ void retro_run(void)
    }
 
    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated) && updated)
+   {
       check_variables(false);
+#ifdef NEED_DEINTERLACER
+      deint_reserve(false);
+#endif
+   }
 
    linevisfirst = is_pal ? first_sl_pal : first_sl;
    linevislast  = is_pal ? last_sl_pal : last_sl;
@@ -1754,6 +1793,7 @@ void retro_run(void)
          PrevInterlaced = (dt == DEINT_WEAVE
                         || dt == DEINT_BOB_OFFSET
                         || dt == DEINT_FASTMAD
+                        || dt == DEINT_ADAPTIVE
                         || dt == DEINT_OFF);
       }
 

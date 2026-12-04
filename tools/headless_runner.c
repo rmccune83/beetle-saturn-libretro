@@ -282,8 +282,15 @@ static void video_cb(const void* d, unsigned w, unsigned h, size_t p)
  FILE* f = fopen(dump_path, "wb"); unsigned y, x;
  if(!f) return;
  fprintf(f, "P6\n%u %u\n255\n", w, h);
- for(y = 0; y < h; y++) { const uint32_t* row = (const uint32_t*)((const char*)d + y * p);
-  for(x = 0; x < w; x++) { unsigned char rgb[3] = { row[x] >> 16, row[x] >> 8, row[x] }; fwrite(rgb, 1, 3, f); } }
+ /* A row per fwrite: a pixel per call took minutes for a 4x frame. */
+ unsigned char* rgb = (unsigned char*)malloc((size_t)w * 3);
+ if(rgb)
+ {
+  for(y = 0; y < h; y++) { const uint32_t* row = (const uint32_t*)((const char*)d + y * p);
+   for(x = 0; x < w; x++) { rgb[x * 3] = row[x] >> 16; rgb[x * 3 + 1] = row[x] >> 8; rgb[x * 3 + 2] = row[x]; }
+   fwrite(rgb, 1, (size_t)w * 3, f); }
+  free(rgb);
+ }
  fclose(f);
 }
 static FILE* wav_f; static unsigned long wav_frames;

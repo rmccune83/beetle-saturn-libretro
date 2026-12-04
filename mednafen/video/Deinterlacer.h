@@ -34,8 +34,10 @@ enum
    DEINT_WEAVE,
    DEINT_OFF,            /* SW renderer matches HW: bypass dfe and
                           * use deferred end-of-frame scanout */
-   DEINT_FASTMAD         /* CPU motion-adaptive deinterlace, port
+   DEINT_FASTMAD,        /* CPU motion-adaptive deinterlace, port
                           * of PCSX2's FastMAD shader */
+   DEINT_ADAPTIVE        /* weave where nothing moved, previous field
+                          * clamped to the current one where it did */
 };
 
 /*
@@ -48,7 +50,7 @@ enum
  * for k in [0, native_field_h); the opposite-parity row blocks
  * still hold whatever was there from the previous Process() call.
  *
- * Five modes:
+ * Six modes:
  *   - WEAVE:      no-op; trusts the surface to already hold both
  *                 fields' row blocks since the previous frame's
  *                 opposite field was never overwritten.  Surface
@@ -65,15 +67,22 @@ enum
  *                 adaptive blending against a two-frame history.
  *                 Surface height presented to libretro is full
  *                 interlaced height.
- *   - OFF:        no-op in the deinterlacer itself; used by renderer-side
+ *   - ADAPTIVE:   keeps this field's rows and fills the opposite-
+ *                 parity rows from its own copy of the previous field:
+ *                 as they were where neither field changed since the
+ *                 time before (weave: full detail, no flicker), and
+ *                 each byte clamped between the current field's rows
+ *                 above and below where something moved (no comb).
+ *                 Full interlaced height.
+ *   - OFF:       no-op in the deinterlacer itself; used by renderer-side
  *                 modes that already fill the full interlaced-height
  *                 surface, such as the mirror/off path and the progressive
  *                 renderer path.  Surface height presented to libretro is
  *                 full interlaced height.
  *
- * WEAVE, BOB_OFFSET, FASTMAD and OFF all produce a full-height
- * surface; the libretro bridge must set PrevInterlaced=true for all
- * four so the reported geometry and the framebuffer base-offset are
+ * WEAVE, BOB_OFFSET, FASTMAD, ADAPTIVE and OFF all produce a
+ * full-height surface; the libretro bridge must set PrevInterlaced=true
+ * for all five so the reported geometry and the framebuffer base-offset are
  * doubled relative to the single-field case.  BOB is the only
  * half-height mode.
  *
@@ -91,17 +100,39 @@ typedef struct
    int32_t   PrevDRect_x;
    unsigned  DeintType;
 
-   /* FastMAD state (allocated lazily on first DEINT_FASTMAD call;
-    * released by Deinterlacer_Cleanup).  See deint_fastmad() in
-    * Deinterlacer.c for the algorithm and the bank-rotation
-    * semantics. */
+   /* FastMAD state (buffers from Deinterlacer_Reserve; released by
+    * Deinterlacer_Cleanup).  See deint_fastmad() in Deinterlacer.c
+    * for the algorithm and the bank-rotation semantics. */
    uint32_t *MadHist[2];
    uint32_t *MadScratch;
+   size_t    MadCapPix;     /* pixels each bank holds */
    int32_t   MadW;
    int32_t   MadH;
    int32_t   MadScratchW;
    int32_t   MadIdx;
    int32_t   MadFramesValid;
+
+   /* Adaptive state (buffers from Deinterlacer_Reserve; released by
+    * Deinterlacer_Cleanup).  Two banks, each one field: AdIdx is the
+    * previous field, AdIdx ^ 1 the one before it, which the current
+    * field replaces.  See deint_adaptive() in Deinterlacer.c. */
+   uint32_t *AdPix[2];      /* AdCapLines lines of AdCapW pixels */
+   int32_t  *AdW[2];        /* width of each line */
+   uint8_t  *AdChg[2];      /* AdCapLines lines of AdMStride bytes:
+                             * 0xFF where the pixel differs from the
+                             * field two before, or that is unknown;
+                             * the first pixel at 1 */
+   uint8_t  *AdLineMask;    /* AdMStride bytes, the first pixel at 1 */
+   int32_t   AdCapW;
+   int32_t   AdCapLines;
+   int32_t   AdMStride;
+   int32_t   AdIdx;
+   unsigned  AdHistCount;   /* fields of usable history, up to 2 */
+   bool      AdParity;      /* the previous field's */
+   int32_t   AdPrevX;
+   int32_t   AdPrevY;
+   int32_t   AdPrevH;
+   int32_t   AdPrevSurfW;
 } Deinterlacer;
 
 void     Deinterlacer_Init(Deinterlacer *d);
@@ -109,6 +140,15 @@ void     Deinterlacer_Cleanup(Deinterlacer *d);
 
 void     Deinterlacer_SetType(Deinterlacer *d, unsigned t);
 unsigned Deinterlacer_GetType(const Deinterlacer *d);
+
+/* Sizes the current type's history for surfaces up to @max_w pixels
+ * wide and interlaced pictures up to @max_h lines tall, and frees what
+ * another type kept; @max_w 0 frees everything.  Call it at load and
+ * after a type change, never per frame: Process allocates nothing,
+ * and a picture larger than what was reserved (or a failed
+ * allocation, reported by a false return) is deinterlaced as by
+ * WEAVE (FASTMAD) or BOB_OFFSET (ADAPTIVE). */
+bool     Deinterlacer_Reserve(Deinterlacer *d, int32_t max_w, int32_t max_h);
 
 void     Deinterlacer_Process(Deinterlacer *d, MDFN_Surface *surface,
             MDFN_Rect *DisplayRect, int32_t *LineWidths, const bool field);
