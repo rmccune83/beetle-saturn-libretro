@@ -561,7 +561,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "beetle_saturn_vdp1_renderer",
       "VDP1 Renderer (Restart Required)",
       NULL,
-      "Experimental. 'OpenGL' additionally draws every VDP1 sprite and polygon on the GPU (OpenGL 3.3, in a context of the core's own) by the VDP1's own rules, and compares the result with the software renderer pass by pass, logging the statistics. What is displayed, and everything the game can observe, still comes from the software renderer. Falls back to software if OpenGL can't be brought up. Turns 'Improved Mesh Transparencies' off while active.",
+      "Experimental. 'OpenGL' additionally draws every VDP1 sprite and polygon on the GPU (OpenGL 3.3, in a context of the core's own) by the VDP1's own rules. At 'VDP1 Resolution' 1x the result is only compared with the software renderer pass by pass, logging the statistics, and what is displayed doesn't change; above 1x it is displayed. Everything the game can observe still comes from the software renderer. Falls back to software if OpenGL can't be brought up. Turns 'Improved Mesh Transparencies' off while active.",
       NULL,
       "video",
       {
@@ -570,6 +570,68 @@ struct retro_core_option_v2_definition option_defs_us[] = {
          { NULL, NULL },
       },
       "software"
+   },
+   {
+      "beetle_saturn_vdp1_scale",
+      "VDP1 Resolution (Restart Required)",
+      NULL,
+      "With the OpenGL VDP1 renderer: draws sprites and polygons this many times larger in each direction and displays them; the rest of the picture is enlarged to match, and so is the output. 1x only compares against the software renderer. Higher values cost more CPU time on the VDP2 thread and more GPU time. Horizontal blend isn't applied above 1x.",
+      NULL,
+      "video",
+      {
+         { "1x", NULL },
+         { "2x", NULL },
+         { "3x", NULL },
+         { "4x", NULL },
+         { "5x", NULL },
+         { "6x", NULL },
+         { "7x", NULL },
+         { "8x", NULL },
+         { NULL, NULL },
+      },
+      "1x"
+   },
+   {
+      "beetle_saturn_vdp1_fill_gaps",
+      "VDP1 Fill Gaps (Restart Required)",
+      NULL,
+      "Above 1x: fills cracks narrower than one original pixel between neighbouring polygons, which come from edges that only meet after rounding to whole original pixels. Applied to the displayed copy only.",
+      NULL,
+      "video",
+      {
+         { "disabled", NULL },
+         { "enabled",  NULL },
+         { NULL, NULL },
+      },
+      "disabled"
+   },
+   {
+      "beetle_saturn_vdp1_triangles",
+      "VDP1 Triangles (Experimental, Restart Required)",
+      NULL,
+      "Experimental, with known faults in some games. Above 1x: draws opaque sprites and polygons as triangles instead of line by line as the VDP1 does. Much faster on the GPU; textures and Gouraud shading follow the VDP1's stepping at the higher resolution. Primitives that read the framebuffer are still drawn line by line.",
+      NULL,
+      "video",
+      {
+         { "disabled", NULL },
+         { "enabled",  NULL },
+         { NULL, NULL },
+      },
+      "disabled"
+   },
+   {
+      "beetle_saturn_vdp1_mesh_blend",
+      "VDP1 Mesh as Transparency (Restart Required)",
+      NULL,
+      "Above 1x: shows mesh sprites and polygons (the checkerboard games use for shadows and see-through effects) half-transparent instead. An enhancement, not what the hardware does.",
+      NULL,
+      "video",
+      {
+         { "disabled", NULL },
+         { "enabled",  NULL },
+         { NULL, NULL },
+      },
+      "disabled"
    },
 #endif
    {

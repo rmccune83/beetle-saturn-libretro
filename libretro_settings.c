@@ -24,5 +24,5 @@ int  setting_cpucache_override = -1;
 unsigned setting_vdp1_renderer = 0; /* VDP1_RENDERER_SOFTWARE */
 unsigned setting_vdp1_scale = 1;
 bool setting_vdp1_fill_gaps = false;
-bool setting_vdp1_triangles = true;
+bool setting_vdp1_triangles = false;
 bool setting_vdp1_mesh_blend = false;

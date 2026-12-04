@@ -1093,6 +1093,11 @@ uint32_t VDP1_HWR_DisplaySeq(void)
  return DispSeq;
 }
 
+unsigned VDP1_HWR_OutScale(void)
+{
+ return VDP1_HWR_Active ? Scale : 1;
+}
+
 const uint16_t* VDP1_HWR_DisplayRows(const uint32_t seq, const unsigned line, unsigned* scale, size_t* pitch, size_t* mask_offs)
 {
  const unsigned slot = seq & 1;

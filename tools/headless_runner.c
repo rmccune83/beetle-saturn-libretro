@@ -19,7 +19,8 @@
 **                           are bit-exact as far as the emulator knows.
 **   RUNNER_HASH_SECTIONS=1  also hash each savestate section by name, to
 **                           see which subsystem diverged first.
-**   RUNNER_DUMP=file.ppm    write every frame to file.ppm (last one wins).
+**   RUNNER_DUMP=file.ppm    write the last frame to file.ppm (nothing if
+**                           it was a dupe).
 **   RUNNER_FRAME_HASH=1     print an FNV-1a hash of every pushed frame's
 **                           pixels (a dupe prints "dupe"), to compare the
 **                           picture between configurations.
@@ -248,6 +249,7 @@ static bool env_cb(unsigned cmd, void* data)
 }
 
 static const char* dump_path;
+static unsigned long dump_at;	/* frames_run of the last frame */
 static int frame_hash;
 static void video_cb(const void* d, unsigned w, unsigned h, size_t p)
 {
@@ -276,7 +278,7 @@ static void video_cb(const void* d, unsigned w, unsigned h, size_t p)
    printf("frame %6lu %ux%u %016llx\n", frames_run, w, h, (unsigned long long)fh);
   }
  }
- if(!dump_path || !d) return;
+ if(!dump_path || !d || frames_run != dump_at) return;
  FILE* f = fopen(dump_path, "wb"); unsigned y, x;
  if(!f) return;
  fprintf(f, "P6\n%u %u\n255\n", w, h);
@@ -400,6 +402,7 @@ int main(int argc, char** argv)
  if(getenv("RUNNER_WAV") && (wav_f = fopen(getenv("RUNNER_WAV"), "wb")))
   wav_header(wav_f, (unsigned)(av.timing.sample_rate + 0.5), 0);
  frames = atoi(argv[3]);
+ dump_at = frames > 0 ? (unsigned long)frames - 1 : 0;
  now_mono(&t0);
  {
   const char* he = getenv("RUNNER_HASH_EVERY"); int every = he ? atoi(he) : 0;

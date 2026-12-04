@@ -120,6 +120,14 @@ uint32_t VDP1_HWR_DisplaySeq(void);
  */
 const uint16_t* VDP1_HWR_DisplayRows(uint32_t seq, unsigned line, unsigned* scale, size_t* pitch, size_t* mask_offs);
 
+/*
+ * How many times larger than the original the displayed picture is, in
+ * each direction: the scale given to VDP1_HWR_Init() when the renderer came
+ * up and draws for display, else 1.  Fixed from VDP1_HWR_Init() to
+ * VDP1_HWR_Kill().
+ */
+unsigned VDP1_HWR_OutScale(void);
+
 #else
 
 #define VDP1_HWR_Active 0
@@ -135,6 +143,7 @@ const uint16_t* VDP1_HWR_DisplayRows(uint32_t seq, unsigned line, unsigned* scal
 #define VDP1_HWR_VRAMWrite(word_addr) ((void)0)
 #define VDP1_HWR_FrameStart() ((void)0)
 #define VDP1_HWR_DisplaySeq() ((uint32_t)0)
+#define VDP1_HWR_OutScale() 1u
 
 #endif
 

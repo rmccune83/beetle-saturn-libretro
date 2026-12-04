@@ -26,6 +26,7 @@
 
 #include "ss.h"
 #include "vdp1.h"
+#include "vdp1_hwr.h"
 #include "vdp2.h"
 #include "scu.h"
 #include "smpc.h"
@@ -571,6 +572,7 @@ static INLINE int32_t AddHCounter(const sscpu_timestamp_t event_timestamp, int32
     }
     lib->vdp1_hires8 = VDP1_GetLine(VCounter, lib->vdp1_line, lib->vdp1_mesh_line, lib->vdp1_line_alt, lib->vdp1_mesh_line_alt, &lib->vdp1_alt_valid, (HRes & 1) ? 352 : 320, (int32_t)RotParams[0].XstAccum >> 1, (int32_t)RotParams[0].YstAccum >> 1, (int32_t)RotParams[0].DX >> 1, (int32_t)RotParams[0].DY >> 1); // Always call, has side effects.
     lib->vdp1_alt_hires8 = lib->vdp1_hires8;
+    lib->vdp1_wide_seq = MDFN_UNLIKELY(VDP1_HWR_Active) ? VDP1_HWR_DisplaySeq() : 0;
     VDP2REND_DrawLine(InternalVB ? -1 : VCounter, CRTLineCounter, !Odd);
     CRTLineCounter++;
    }

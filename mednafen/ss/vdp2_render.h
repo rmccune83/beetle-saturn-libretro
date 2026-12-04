@@ -79,6 +79,9 @@ struct VDP2Rend_LIB
  bool vdp1_alt_hires8;
  bool vdp1_alt_valid;
  bool win_ymet[2];
+ /* Non-zero: the VDP1 GPU renderer has enlarged rows for this line's
+  * framebuffer; see VDP1_HWR_DisplayRows(). */
+ uint32_t vdp1_wide_seq;
  uint16_t vdp1_line[352];
  uint16_t vdp1_line_alt[352];
  // Mesh side-buffer scanline staged here by VDP1_GetLine when the

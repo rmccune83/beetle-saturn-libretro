@@ -22,6 +22,19 @@
 #  3. The same with MDFN_SS_VDP1_HWR_FORCEMODES=1, which forces every
 #     colour calculation mode (half-transparency, shadow, MSB on, ...)
 #     onto the commands: zero mismatched pixels.
+#
+# Enlarged output (scale 2 with gap filling and mesh blend; 3 with mesh
+# blend; 4 with triangles, which are off by default):
+#  4. Savestate hashes identical to renderer=software: drawing for display
+#     alters nothing the system can see.
+#  5. Every frame exactly twice the software frame's size in each
+#     direction, enlarged sprite rows used, and a second run gives
+#     identical frames.
+#  6. MDFN_SS_VDP2_WIDE_BRUTE=1, which mixes every output pixel instead of
+#     copying the ones the 1x line already has, gives identical frames, at
+#     scales 2, 3 and 4 (each scale has its own comparison code).
+#  7. With the frontend lending its buffer every frame (RUNNER_LEND=1), the
+#     loans are kept to, and the frames pushed are the same.
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -48,11 +61,16 @@ fi
 dd if=/dev/zero of="$WORK/silence.bin" bs=2352 count=750 2>/dev/null
 printf 'FILE "silence.bin" BINARY\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n' > "$WORK/audio.cue"
 
+# Hash lines go to stdout, the core's log to stderr; kept apart, as the
+# log would otherwise land in the middle of hash lines.  NAME.h gets the
+# hash lines, NAME.err the log, NAME.status the runner's exit status.
 run() # name, then env and options
 {
    name=$1; shift
-   env RUNNER_SYSDIR="$SYSDIR" ${PRELOAD:+LD_PRELOAD="$PRELOAD"} "$@" \
-      "$WORK/runner$EXE" "$CORE" "$WORK/audio.cue" "$FRAMES" $OPTS > "$WORK/$name.log" 2>&1 || true
+   st=0
+   env RUNNER_SYSDIR="$SYSDIR" ${PRELOAD:+LD_PRELOAD="$PRELOAD"} "$@"       "$WORK/runner$EXE" "$CORE" "$WORK/audio.cue" "$FRAMES" $OPTS > "$WORK/$name.out" 2> "$WORK/$name.err" || st=$?
+   echo "$st" > "$WORK/$name.status"
+   grep -E '^frame +[0-9]+ (state [0-9a-f]+|[0-9]+x[0-9]+ ([0-9a-f]{16}|dupe))$' "$WORK/$name.out" > "$WORK/$name.h" || true
 }
 
 fail=0
@@ -60,20 +78,14 @@ fail=0
 OPTS="beetle_saturn_vdp1_renderer=software"
 run sw RUNNER_HASH_EVERY=500 RUNNER_FRAME_HASH=1
 OPTS="beetle_saturn_vdp1_renderer=opengl"
-run gl RUNNER_HASH_EVERY=500 RUNNER_FRAME_HASH=1
-# The statistics need the core's log, which would land in the middle of
-# hash lines; so a run of their own.
-run cmp RUNNER_VERBOSE=1
+run gl RUNNER_HASH_EVERY=500 RUNNER_FRAME_HASH=1 RUNNER_VERBOSE=1
 
-if grep -q "hardware renderer unavailable" "$WORK/cmp.log"; then
-   grep "hardware renderer unavailable" "$WORK/cmp.log" >&2
+if grep -q "hardware renderer unavailable" "$WORK/gl.err"; then
+   grep "hardware renderer unavailable" "$WORK/gl.err" >&2
    echo "SKIP: no OpenGL 3.3 here" >&2
    exit 77
 fi
 
-# Hash lines only; the runner's timing line can land in the middle of one.
-grep -E '^frame +[0-9]+ (state [0-9a-f]+|[0-9]+x[0-9]+ ([0-9a-f]{16}|dupe))$' "$WORK/sw.log" > "$WORK/sw.h" || true
-grep -E '^frame +[0-9]+ (state [0-9a-f]+|[0-9]+x[0-9]+ ([0-9a-f]{16}|dupe))$' "$WORK/gl.log" > "$WORK/gl.h" || true
 n=$(wc -l < "$WORK/sw.h")
 if [ "$n" -lt "$FRAMES" ] || ! cmp -s "$WORK/sw.h" "$WORK/gl.h"; then
    echo "FAIL 1: software and opengl hashes differ ($n lines)"; diff "$WORK/sw.h" "$WORK/gl.h" | head -5; fail=1
@@ -92,10 +104,67 @@ check() # log, label, number
       echo "ok $3: $2: $passes passes compared, 0 mismatched pixels"
    fi
 }
-check "$WORK/cmp.log" "opengl at 1x" 2
+check "$WORK/gl.err" "opengl at 1x" 2
 
 OPTS="beetle_saturn_vdp1_renderer=opengl"
 run force MDFN_SS_VDP1_HWR_FORCEMODES=1 RUNNER_VERBOSE=1
-check "$WORK/force.log" "opengl at 1x, all write modes forced" 3
+check "$WORK/force.err" "opengl at 1x, all write modes forced" 3
+
+# Enlarged output.
+OPTS="beetle_saturn_vdp1_renderer=opengl beetle_saturn_vdp1_scale=2x beetle_saturn_vdp1_fill_gaps=enabled beetle_saturn_vdp1_mesh_blend=enabled"
+run s2 RUNNER_HASH_EVERY=500 RUNNER_FRAME_HASH=1 RUNNER_VERBOSE=1
+run s2b RUNNER_HASH_EVERY=500 RUNNER_FRAME_HASH=1
+run s2brute RUNNER_FRAME_HASH=1 RUNNER_VERBOSE=1 MDFN_SS_VDP2_WIDE_BRUTE=1
+run s2lend RUNNER_FRAME_HASH=1 RUNNER_LEND=1
+
+grep ' state ' "$WORK/sw.h" > "$WORK/sw.st" || true
+grep ' state ' "$WORK/s2.h" > "$WORK/s2.st" || true
+n=$(wc -l < "$WORK/sw.st")
+if [ "$n" -eq 0 ] || ! cmp -s "$WORK/sw.st" "$WORK/s2.st"; then
+   echo "FAIL 4: savestates at 2x differ from software ($n hashes)"; diff "$WORK/sw.st" "$WORK/s2.st" | head -5; fail=1
+else
+   echo "ok 4: savestates at 2x identical to software ($n hashes)"
+fi
+
+grep -v ' state ' "$WORK/sw.h" > "$WORK/sw.f" || true
+grep -v ' state ' "$WORK/s2.h" > "$WORK/s2.f" || true
+grep -v ' state ' "$WORK/s2b.h" > "$WORK/s2b.f" || true
+# Frame number and size of each frame; the size at 2x is twice software's.
+bad=$(awk 'NR == FNR { split($3, d, "x"); want[$2] = (2 * d[1]) "x" (2 * d[2]); next }
+           { if (!($2 in want) || want[$2] != $3) bad++ } END { print bad + 0 }' "$WORK/sw.f" "$WORK/s2.f")
+wide=$(sed -n 's/.*\[VDP2\] output scale 2: \([0-9]*\) lines with enlarged sprite rows.*/\1/p' "$WORK/s2.err")
+n=$(wc -l < "$WORK/s2.f")
+if [ "$n" -lt "$FRAMES" ] || [ "$bad" != 0 ] || [ -z "$wide" ] || [ "$wide" -eq 0 ] || ! cmp -s "$WORK/s2.f" "$WORK/s2b.f"; then
+   echo "FAIL 5: 2x: $n frames, $bad not twice the software size, ${wide:-no} lines with enlarged sprite rows, second run $(cmp -s "$WORK/s2.f" "$WORK/s2b.f" && echo identical || echo different)"; fail=1
+else
+   echo "ok 5: 2x: $n frames twice the software size, identical in a second run; $wide lines with enlarged sprite rows"
+fi
+
+brute() # frame hashes of the normal run, name of the brute run, scale
+{
+   if [ ! -s "$1" ] || ! cmp -s "$1" "$WORK/$2.h" || ! grep -q "every pixel mixed" "$WORK/$2.err"; then
+      echo "FAIL 6: ${3}x: every pixel mixed gives different frames"; diff "$1" "$WORK/$2.h" | head -5; fail=1
+   else
+      echo "ok 6: ${3}x: every pixel mixed gives identical frames ($(wc -l < "$1") frames)"
+   fi
+}
+brute "$WORK/s2.f" s2brute 2
+OPTS="beetle_saturn_vdp1_renderer=opengl beetle_saturn_vdp1_scale=3x beetle_saturn_vdp1_mesh_blend=enabled"
+run s3 RUNNER_FRAME_HASH=1
+run s3brute RUNNER_FRAME_HASH=1 RUNNER_VERBOSE=1 MDFN_SS_VDP2_WIDE_BRUTE=1
+brute "$WORK/s3.h" s3brute 3
+OPTS="beetle_saturn_vdp1_renderer=opengl beetle_saturn_vdp1_scale=4x beetle_saturn_vdp1_triangles=enabled"
+run s4 RUNNER_FRAME_HASH=1
+run s4brute RUNNER_FRAME_HASH=1 RUNNER_VERBOSE=1 MDFN_SS_VDP2_WIDE_BRUTE=1
+brute "$WORK/s4.h" s4brute 4
+
+# The lent run's frames: each as the unlent run's, or a dupe.
+lent=$(sed -n 's/^lent \([0-9]*\): \([0-9]*\) pushed zero-copy.*/\2/p' "$WORK/s2lend.err")
+bad=$(awk 'NR == FNR { f[$2] = $0; next } $3 != "dupe" && f[$2] != $0 { bad++ } END { print bad + 0 }' "$WORK/s2.f" "$WORK/s2lend.h")
+if [ "$(cat "$WORK/s2lend.status")" != 0 ] || [ -z "$lent" ] || [ "$lent" -eq 0 ] || [ "$bad" != 0 ]; then
+   echo "FAIL 7: 2x lent: exit $(cat "$WORK/s2lend.status"), ${lent:-no} frames zero-copy, $bad frames different"; grep '^frame [0-9]*:' "$WORK/s2lend.err" | head -3; fail=1
+else
+   echo "ok 7: 2x lent: $lent frames pushed zero-copy, the same as unlent"
+fi
 
 exit $fail

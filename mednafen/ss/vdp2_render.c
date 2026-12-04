@@ -30,8 +30,13 @@
 #include "../mdfn_gameinfo.h"
 #include "vdp2_common.h"
 #include "vdp2_render.h"
+#include "vdp1_hwr.h"
 #include "mpeg.h"
 
+#include <stdlib.h>
+#ifdef HAVE_VDP1_HWR
+#include <libretro.h>
+#endif
 #include <retro_timers.h>
 #include <rthreads/rthreads.h>
 #include <string.h>
@@ -79,6 +84,31 @@ static struct EmulateSpecStruct* espec = NULL;
 /* Row for scanout lines the frame's surface does not hold (a
  * frontend-lent window); sized for the widest line. */
 static uint32_t SpillRow[704];
+
+/* Output scale: with the VDP1 GPU renderer drawing for display, each line
+ * of the picture is OutScale rows of OutScale times as many pixels, and
+ * the line buffers are wide enough to mix a whole enlarged row at once.
+ * Everything that follows from it is behind OutScale > 1; builds without
+ * the GPU renderer keep the original sizes. */
+#ifdef HAVE_VDP1_HWR
+#define OUT_SCALE_MAX 8
+#else
+#define OUT_SCALE_MAX 1
+#endif
+#define LB_W (704 * OUT_SCALE_MAX)
+static unsigned OutScale = 1;
+#ifdef HAVE_VDP1_HWR
+/* A line at its original size, on its way to being enlarged. */
+static uint32_t ScaleTmp[704];
+/* Test aid (environment variable MDFN_SS_VDP2_WIDE_BRUTE): mix every
+ * output pixel of rows with enlarged sprite data, instead of copying the
+ * ones the 1x line already has; the pictures must come out the same. */
+static bool WideBrute;
+/* Lines drawn with enlarged sprite rows; output pixels in them, and of
+ * those, how many were mixed (the rest copied).  Render thread only. */
+static uint64_t WideLines;
+static uint64_t WidePix[2];
+#endif
 static bool PAL;
 static bool CorrectAspect;
 static bool ShowHOverscan;
@@ -640,29 +670,29 @@ struct RotVars
 
 static struct
 {
- uint64_t spr[704];
- uint64_t rbg0[704];
+ uint64_t spr[LB_W];
+ uint64_t rbg0[LB_W];
  union
  {
-  uint64_t nbg[4][8 + 704 + 8];
+  uint64_t nbg[4][8 + LB_W + 8];
   struct
   {
    /* `sizeof(nbg)` here would walk up into the enclosing union, which
     * the non-standard name lookup.  Spell
     * the size out literally instead -- both branches stay in lockstep
     * with the nbg array's declared dimensions above. */
-   uint8_t dummy[sizeof(uint64_t[4][8 + 704 + 8]) / 2];
+   uint8_t dummy[sizeof(uint64_t[4][8 + LB_W + 8]) / 2];
    uint16_t vcscr[2][88 + 1 + 1];	/* + 1 for fine x scroll != 0, + 1 for pointer shenanigans in FetchVCScroll */
   };
   struct
   {
-   uint8_t rotdummy[sizeof(uint64_t[4][8 + 704 + 8]) / 4];
+   uint8_t rotdummy[sizeof(uint64_t[4][8 + LB_W + 8]) / 4];
    uint8_t rotabsel[352];	/* Also used as a scratch buffer in T_DrawRBG() to handle mosaic-related junk. */
    struct RotVars rotv[2];
    uint32_t rotcoeff[352];
   };
  };
- __attribute__((aligned(16))) uint8_t lc[704];
+ __attribute__((aligned(16))) uint8_t lc[LB_W];
 } LB;
 
 // LB.* zero-fill skip state.
@@ -3685,7 +3715,7 @@ enum
  * (per-pixel GPR->vector key marshalling), so the gather form is also
  * the measured answer to the SIMD question at this LB pixel format.
  */
-static const uint64_t MixIt_NullRow[704] = { 0 };
+static const uint64_t MixIt_NullRow[LB_W] = { 0 };
 
 static INLINE uint64_t MixIt_Fetch(const uint64_t* const* bases, const uint32_t i, const unsigned st, const uint64_t back_pix)
 {
@@ -4125,6 +4155,596 @@ static void (*MixIt[2][7][2][2])(uint32_t* target, const unsigned vdp2_line, con
 #undef T_MixIt_NAME
 #undef T_MixIt_BODY
 
+#ifdef HAVE_VDP1_HWR
+/*
+ * Enlarged output: the VDP1 GPU renderer's enlarged sprite rows mixed with
+ * the other layers, once per output row (DrawLineWide()).
+ *
+ * MixIt() is a function of each pixel's own entries in the line buffers
+ * (gradation, which also reads the neighbours, isn't drawn this way), and
+ * the sprite window test depends only on the sprite data and x.  So an
+ * output pixel whose enlarged sprite word equals the word the 1x line has
+ * at that position comes out exactly as that pixel of the 1x line, and is
+ * copied from it; so is one whose word was already mixed for the same 1x
+ * pixel in an earlier row.  The others are gathered into the start of the
+ * line buffers, with the other layers' entries of their 1x pixel, mixed in
+ * one go by the same MixIt(), and put in place.  The sprite window's effect
+ * on the other layers stays as worked out for the 1x line.
+ */
+typedef void (*MixItFn)(uint32_t* target, const unsigned vdp2_line, const unsigned w, const uint32_t back_rgb24, const uint64_t* blursrc);
+
+extern retro_log_printf_t log_cb;
+
+/* Copies of the 1x line buffers of the other layers. */
+static struct
+{
+ uint64_t rbg0[704];
+ uint64_t nbg[4][704];
+ uint8_t lc[704];
+} WideBak;
+
+/* Entries to mix: sprite word, 1x pixel, output pixel, result. */
+static struct
+{
+ uint16_t word[LB_W];
+ uint16_t i[LB_W];
+ uint16_t j[LB_W];
+ uint32_t out[LB_W];
+
+ /* Output pixels with the same 1x pixel and sprite word as the entry
+  * listed just before them in the same row: where they go, and which
+  * entry. */
+ uint16_t dup_j[LB_W];
+ uint16_t dup_m[LB_W];
+ unsigned dup_count;
+} WideComp;
+
+/* Per 1x pixel of the line: the last sprite word mixed for it in an
+ * earlier row (0x10000: none yet), and the result. */
+static struct
+{
+ uint32_t word[704];
+ uint32_t out[704];
+} WideCache;
+
+/* What ApplyWin() would do to the sprite layer, as AND masks, per 1x pixel
+ * and sprite window bit. */
+static uint64_t WideWinMask[704][2];
+
+/* Mesh mixed by halves (mesh_blend): the output pixels of a row and which
+ * pair of entries each takes; and per 1x pixel, the last pair of sprite
+ * words mixed for it (1 << 32 | first | second << 16; 0: none yet) and the
+ * result, as WideCache. */
+static struct
+{
+ uint16_t j[LB_W];
+ uint16_t m[LB_W];
+ uint64_t key[704];
+ uint32_t out[704];
+} WideMB;
+
+/*
+ * One output row: output pixels whose sprite word is the 1x line's at that
+ * position get the 1x line's mixed pixel, and likewise for a word already
+ * mixed for that position in an earlier row; the others are listed in
+ * WideComp (repeats within the row separately).  Returns how many were
+ * listed.  Specialised per scale (OS) and for 704-wide modes (HR), where
+ * VDP2 shows each sprite word twice.
+ */
+#define WIDE_GATHER_BODY(OS, HR)                                              \
+{                                                                             \
+ unsigned k = 0;                                                              \
+ unsigned i;                                                                  \
+                                                                              \
+ for(i = 0; i < w; i++)                                                       \
+ {                                                                            \
+  const unsigned j0 = i * (OS);                                               \
+  const uint16_t ref = sw_spr[i >> (HR)];                                     \
+  const uint32_t m1 = mixed1x[i];                                             \
+  unsigned s;                                                                 \
+                                                                              \
+  if((OS) == 4 && !(HR))                                                      \
+  {                                                                           \
+   /* Common case: four words at once. */                                     \
+   uint64_t v4;                                                               \
+                                                                              \
+   memcpy(&v4, &src[j0], sizeof(v4));                                         \
+   if(MDFN_LIKELY(v4 == ref * (uint64_t)0x0001000100010001ULL))               \
+   {                                                                          \
+    const uint64_t m2 = m1 * (uint64_t)0x0000000100000001ULL;                 \
+                                                                              \
+    memcpy(&wt[j0 + 0], &m2, sizeof(m2));                                     \
+    memcpy(&wt[j0 + 2], &m2, sizeof(m2));                                     \
+    continue;                                                                 \
+   }                                                                          \
+  }                                                                           \
+  else if((OS) == 4 && (HR))                                                  \
+  {                                                                           \
+   /* Four output pixels, two sprite words. */                                \
+   uint32_t v2;                                                               \
+                                                                              \
+   memcpy(&v2, &src[j0 >> 1], sizeof(v2));                                    \
+   if(MDFN_LIKELY(v2 == ref * (uint32_t)0x00010001U))                         \
+   {                                                                          \
+    const uint64_t m2 = m1 * (uint64_t)0x0000000100000001ULL;                 \
+                                                                              \
+    memcpy(&wt[j0 + 0], &m2, sizeof(m2));                                     \
+    memcpy(&wt[j0 + 2], &m2, sizeof(m2));                                     \
+    continue;                                                                 \
+   }                                                                          \
+  }                                                                           \
+  else                                                                        \
+  {                                                                           \
+   bool all = true;                                                           \
+                                                                              \
+   for(s = 0; s < (OS); s++)                                                  \
+    all &= (src[(j0 + s) >> (HR)] == ref);                                    \
+                                                                              \
+   if(MDFN_LIKELY(all))                                                       \
+   {                                                                          \
+    for(s = 0; s < (OS); s++)                                                 \
+     wt[j0 + s] = m1;                                                         \
+    continue;                                                                 \
+   }                                                                          \
+  }                                                                           \
+                                                                              \
+  for(s = 0; s < (OS); s++)                                                   \
+  {                                                                           \
+   const unsigned j = j0 + s;                                                 \
+   const uint16_t v = src[j >> (HR)];                                         \
+                                                                              \
+   if(v == ref)                                                               \
+    wt[j] = m1;                                                               \
+   else if(v == WideCache.word[i])                                            \
+    wt[j] = WideCache.out[i];                                                 \
+   else if(k && WideComp.i[k - 1] == i && WideComp.word[k - 1] == v)          \
+   {                                                                          \
+    WideComp.dup_j[WideComp.dup_count] = j;                                   \
+    WideComp.dup_m[WideComp.dup_count] = k - 1;                               \
+    WideComp.dup_count++;                                                     \
+   }                                                                          \
+   else                                                                       \
+   {                                                                          \
+    WideComp.word[k] = v;                                                     \
+    WideComp.i[k] = i;                                                        \
+    WideComp.j[k] = j;                                                        \
+    k++;                                                                      \
+   }                                                                          \
+  }                                                                           \
+ }                                                                            \
+                                                                              \
+ return k;                                                                    \
+}
+
+#define WIDE_GATHER_NAME(OS, HR) WideGather_##OS##_##HR
+#define DEFINE_WIDE_GATHER(OS, HR)                                                                     \
+ static unsigned WIDE_GATHER_NAME(OS, HR)(const uint16_t* const src, const uint16_t* const sw_spr,     \
+                                          const uint32_t* const mixed1x, uint32_t* const wt,          \
+                                          const unsigned w)                                           \
+ WIDE_GATHER_BODY(OS, HR)
+
+DEFINE_WIDE_GATHER(2, 0) DEFINE_WIDE_GATHER(2, 1)
+DEFINE_WIDE_GATHER(3, 0) DEFINE_WIDE_GATHER(3, 1)
+DEFINE_WIDE_GATHER(4, 0) DEFINE_WIDE_GATHER(4, 1)
+DEFINE_WIDE_GATHER(5, 0) DEFINE_WIDE_GATHER(5, 1)
+DEFINE_WIDE_GATHER(6, 0) DEFINE_WIDE_GATHER(6, 1)
+DEFINE_WIDE_GATHER(7, 0) DEFINE_WIDE_GATHER(7, 1)
+DEFINE_WIDE_GATHER(8, 0) DEFINE_WIDE_GATHER(8, 1)
+
+static unsigned (*const WideGatherTab[OUT_SCALE_MAX - 1][2])(const uint16_t* const src, const uint16_t* const sw_spr, const uint32_t* const mixed1x, uint32_t* const wt, const unsigned w) =
+{
+ { WIDE_GATHER_NAME(2, 0), WIDE_GATHER_NAME(2, 1) },
+ { WIDE_GATHER_NAME(3, 0), WIDE_GATHER_NAME(3, 1) },
+ { WIDE_GATHER_NAME(4, 0), WIDE_GATHER_NAME(4, 1) },
+ { WIDE_GATHER_NAME(5, 0), WIDE_GATHER_NAME(5, 1) },
+ { WIDE_GATHER_NAME(6, 0), WIDE_GATHER_NAME(6, 1) },
+ { WIDE_GATHER_NAME(7, 0), WIDE_GATHER_NAME(7, 1) },
+ { WIDE_GATHER_NAME(8, 0), WIDE_GATHER_NAME(8, 1) },
+};
+
+#undef DEFINE_WIDE_GATHER
+#undef WIDE_GATHER_NAME
+#undef WIDE_GATHER_BODY
+
+/* WideBrute: every output pixel of the row listed, nothing copied. */
+static unsigned WideGatherAll(const uint16_t* const src, const unsigned ww, const unsigned os, const unsigned hr)
+{
+ unsigned j;
+
+ for(j = 0; j < ww; j++)
+ {
+  WideComp.word[j] = src[j >> hr];
+  WideComp.i[j] = j / os;
+  WideComp.j[j] = j;
+ }
+
+ return ww;
+}
+
+static void MakeWinMasks(const unsigned wlayer, const unsigned w)
+{
+ unsigned x = 0;
+ unsigned piece;
+
+ for(piece = 0; piece < 5; piece++)
+ {
+  bool xmet[2];
+  bool cwv[2];
+  bool cc_cwv[2];
+  uint64_t masks[2];
+  unsigned bound;
+
+  xmet[0] = ((x >= Window[0].CurXStart) & (x <= Window[0].CurXEnd));
+  xmet[1] = ((x >= Window[1].CurXStart) & (x <= Window[1].CurXEnd));
+
+  GetCWV(WinControl[wlayer], xmet, cwv);
+  GetCWV(WinControl[WINLAYER_CC], xmet, cc_cwv);
+
+  if(!((cwv[0] ^ cwv[1]) | (cc_cwv[0] ^ cc_cwv[1])))
+  {
+   if(cwv[0])
+    masks[0] = ~(uint64_t)0xFFFFFFFF;
+   else if(cc_cwv[0])
+    masks[0] = ~(uint64_t)(1U << PIX_CCE_SHIFT);
+   else
+    masks[0] = ~(uint64_t)0;
+
+   masks[1] = masks[0];
+  }
+  else
+  {
+   unsigned i;
+
+   for(i = 0; i < 2; i++)
+   {
+    uint64_t m = ~(uint64_t)0;
+
+    if(cwv[i])
+     m = ~(uint64_t)0xFFFFFFFF;
+
+    if(cc_cwv[i])
+     m &= ~(uint64_t)(1U << PIX_CCE_SHIFT);
+
+    masks[i] = m;
+   }
+  }
+
+  bound = (WinPieces[piece] < w) ? WinPieces[piece] : w;
+
+  for(; MDFN_LIKELY(x < bound); x++)
+  {
+   WideWinMask[x][0] = masks[0];
+   WideWinMask[x][1] = masks[1];
+  }
+
+  if(x < WinPieces[piece])
+   x = WinPieces[piece];
+ }
+
+ for(; x < w; x++)
+  WideWinMask[x][0] = WideWinMask[x][1] = ~(uint64_t)0;
+}
+
+/* Mixes entries [0, cnt) of WideComp into WideComp.out[]. */
+static void WideMixEntries(const unsigned cnt, const MixItFn mix, const unsigned vdp2_line, const uint32_t back_rgb24, const uint64_t* blursrc)
+{
+ unsigned m;
+
+ DrawSpriteData[0][(SDCTL >> 8) & 0x1][SPCTL_Low](WideComp.word, false, cnt);
+
+ for(m = 0; m < cnt; m++)
+ {
+  const unsigned i = WideComp.i[m];
+  unsigned n;
+
+  LB.spr[m] &= WideWinMask[i][(LB.spr[m] >> PIX_SWBIT_SHIFT) & 1];
+  LB.rbg0[m] = WideBak.rbg0[i];
+  LB.lc[m] = WideBak.lc[i];
+  for(n = 0; n < 4; n++)
+   LB.nbg[n][8 + m] = WideBak.nbg[n][i];
+ }
+
+ mix(WideComp.out, vdp2_line, cnt, back_rgb24, blursrc);
+}
+
+/* Mixes the n pairs of mesh entries listed, averages each pair, and puts
+ * the results at the q output pixels listed in WideMB. */
+static void WideMeshFlush(uint32_t* const wt, const unsigned n, const unsigned q, const MixItFn mix, const unsigned vdp2_line, const uint32_t back_rgb24, const uint64_t* blursrc)
+{
+ unsigned m, e;
+
+ WideMixEntries(n * 2, mix, vdp2_line, back_rgb24, blursrc);
+
+ for(m = 0; m < n; m++)
+ {
+  const uint32_t a = WideComp.out[m * 2 + 0];
+  const uint32_t b = WideComp.out[m * 2 + 1];
+  const uint32_t o = ((a >> 1) & 0x7F7F7F7F) + ((b >> 1) & 0x7F7F7F7F) + (a & b & 0x01010101);
+  const unsigned i = WideComp.i[m * 2];
+
+  WideComp.out[m * 2] = o;
+  WideMB.key[i] = ((uint64_t)1 << 32) | WideComp.word[m * 2 + 0] | ((uint32_t)WideComp.word[m * 2 + 1] << 16);
+  WideMB.out[i] = o;
+ }
+
+ for(e = 0; e < q; e++)
+  wt[WideMB.j[e]] = WideComp.out[WideMB.m[e] * 2];
+}
+
+#define WIDE_MARKED(mrow, x) (((mrow)[(x) >> 4] >> ((x) & 0xF)) & 1)
+
+/*
+ * Draws line out_line as OutScale output rows from the enlarged sprite
+ * rows, into the surface at original x position xoffs (the span the 1x line
+ * was mixed into, w pixels; mixed1x is that mix).  Call right after the 1x
+ * mix, with the line buffers as it left them.  Returns false, having drawn
+ * nothing, if there are no enlarged rows to draw from.
+ */
+static bool DrawLineWide(const uint16_t out_line, const uint16_t vdp2_line, const unsigned w, const unsigned xoffs, const uint32_t* const mixed1x,
+                         const MixItFn mix, const uint32_t back_rgb24, const uint64_t* blursrc)
+{
+ const unsigned os = OutScale;
+ const unsigned hr = (HRes & 0x2) >> 1;
+ const unsigned ww = w * os;
+ const unsigned sw = ww >> hr;	/* Sprite words in an output row. */
+ const uint16_t* const sw_spr = LIB[vdp2_line].vdp1_line;
+ unsigned ws = 0;
+ size_t wpitch = 0;
+ size_t mask_offs = 0;
+ const uint16_t* wrows;
+ const uint32_t* prev_wt = NULL;
+ unsigned r, i, n;
+
+ if((size_t)(xoffs + w) * os > (size_t)espec->surface->w || ww > LB_W)
+  return false;
+
+ wrows = VDP1_HWR_DisplayRows(LIB[vdp2_line].vdp1_wide_seq, vdp2_line & 0xFF, &ws, &wpitch, &mask_offs);
+
+ if(!wrows || ws != os)
+  return false;
+
+ memcpy(WideBak.rbg0, LB.rbg0, w * sizeof(uint64_t));
+ memcpy(WideBak.lc, LB.lc, w * sizeof(uint8_t));
+ for(n = 0; n < 4; n++)
+  memcpy(WideBak.nbg[n], LB.nbg[n] + 8, w * sizeof(uint64_t));
+ MakeWinMasks(WINLAYER_SPRITE, w);
+
+ for(i = 0; i < w; i++)
+  WideCache.word[i] = 0x10000;
+
+ if(mask_offs)
+ {
+  for(i = 0; i < w; i++)
+   WideMB.key[i] = 0;
+ }
+
+ for(r = 0; r < os; r++)
+ {
+  uint32_t* const row = MDFN_Surface_Line(espec->surface, (int32_t)(out_line * os + r), SpillRow);
+  const uint16_t* const src = wrows + r * wpitch;
+  uint32_t* wt;
+  unsigned k, m, d;
+
+  if(row == SpillRow)	/* Not held by a lent window. */
+  {
+   prev_wt = NULL;
+   continue;
+  }
+
+  wt = row + (size_t)xoffs * os;
+
+  /* Same sprite data as the row above gives the same pixels. */
+  if(prev_wt && !WideBrute && !memcmp(src, src - wpitch, sw * sizeof(uint16_t)) &&
+     (!mask_offs || !memcmp(src + mask_offs, src + mask_offs - wpitch, ((sw + 15) / 16) * sizeof(uint16_t))))
+  {
+   memcpy(wt, prev_wt, ww * sizeof(uint32_t));
+   prev_wt = wt;
+   continue;
+  }
+  prev_wt = wt;
+
+  WideComp.dup_count = 0;
+  if(MDFN_UNLIKELY(WideBrute))
+   k = WideGatherAll(src, ww, os, hr);
+  else
+   k = WideGatherTab[os - 2][hr](src, sw_spr, mixed1x, wt, w);
+
+  if(k)
+  {
+   WideMixEntries(k, mix, vdp2_line, back_rgb24, blursrc);
+
+   for(m = 0; m < k; m++)
+   {
+    const unsigned ci = WideComp.i[m];
+
+    wt[WideComp.j[m]] = WideComp.out[m];
+    WideCache.word[ci] = WideComp.word[m];
+    WideCache.out[ci] = WideComp.out[m];
+   }
+
+   for(d = 0; d < WideComp.dup_count; d++)
+    wt[WideComp.dup_j[d]] = WideComp.out[WideComp.dup_m[d]];
+  }
+
+  /*
+   * mesh_blend: meshes the GPU renderer couldn't mix itself (palette
+   * colors, or nothing under them but VDP2 layers) are marked in a bitmap
+   * after the row, holes included.  The sprite word one original pixel to
+   * the left or right of a marked one is the other half of the mesh (the
+   * mesh's color if this is a hole, what's under the mesh if not).  Both
+   * words are mixed with this pixel's other layers, and the two results
+   * averaged, in pairs of entries.
+   */
+  if(mask_offs)
+  {
+   const uint16_t* const mrow = src + mask_offs;
+   const unsigned max_pairs = LB_W / 2;
+   unsigned np = 0;	/* Pairs listed. */
+   unsigned q = 0;	/* Output pixels listed. */
+   unsigned mw;
+
+   for(mw = 0; mw < (sw + 15) / 16; mw++)
+   {
+    const unsigned xe = (sw < mw * 16 + 16) ? sw : (mw * 16 + 16);
+    unsigned x;
+
+    if(!mrow[mw])
+     continue;
+
+    for(x = mw * 16; x < xe; x++)
+    {
+     unsigned px, s;
+     uint16_t a, b;
+
+     if(!WIDE_MARKED(mrow, x))
+      continue;
+
+     if((x + os) < sw && WIDE_MARKED(mrow, x + os))
+      px = x + os;
+     else if(x >= os && WIDE_MARKED(mrow, x - os))
+      px = x - os;
+     else
+      continue;
+
+     a = src[x];
+     b = src[px];
+
+     if(a == b)
+      continue;
+
+     for(s = 0; s <= hr; s++)
+     {
+      const unsigned j = (x << hr) + s;
+      const unsigned mi = j / os;
+      const uint64_t key = ((uint64_t)1 << 32) | a | ((uint32_t)b << 16);
+
+      if(!WideBrute && WideMB.key[mi] == key)
+      {
+       wt[j] = WideMB.out[mi];
+       continue;
+      }
+
+      if(!np || WideComp.i[np * 2 - 2] != mi || WideComp.word[np * 2 - 2] != a || WideComp.word[np * 2 - 1] != b)
+      {
+       if(np == max_pairs)
+       {
+        WideMeshFlush(wt, np, q, mix, vdp2_line, back_rgb24, blursrc);
+        np = 0;
+        q = 0;
+       }
+
+       WideComp.word[np * 2 + 0] = a;
+       WideComp.word[np * 2 + 1] = b;
+       WideComp.i[np * 2 + 0] = mi;
+       WideComp.i[np * 2 + 1] = mi;
+       np++;
+      }
+      WideMB.j[q] = j;
+      WideMB.m[q] = np - 1;
+      q++;
+     }
+    }
+   }
+
+   if(np)
+    WideMeshFlush(wt, np, q, mix, vdp2_line, back_rgb24, blursrc);
+  }
+
+  WidePix[0] += ww;
+  WidePix[1] += k;
+ }
+
+ WideLines++;
+ return true;
+}
+
+#undef WIDE_MARKED
+
+/*
+ * The 1x line in ScaleTmp, enlarged into the line's OutScale rows: the
+ * displayed part, lw pixels from DisplayRect.x, except original x positions
+ * [skip0, skip1), which DrawLineWide() has drawn.
+ */
+static void EnlargeLine(const uint16_t out_line, const int32_t lw, const int32_t skip0, const int32_t skip1)
+{
+ const unsigned os = OutScale;
+ const int32_t dx0 = espec->DisplayRect.x;
+ const uint32_t* first = NULL;
+ int32_t dx1 = dx0 + lw;
+ unsigned r;
+
+ if(dx1 > 704)
+  dx1 = 704;
+ if(dx1 > espec->surface->w / (int32_t)os)
+  dx1 = espec->surface->w / (int32_t)os;
+ if(dx1 <= dx0)
+  return;
+
+ for(r = 0; r < os; r++)
+ {
+  uint32_t* const d = MDFN_Surface_Line(espec->surface, (int32_t)(out_line * os + r), SpillRow);
+  int32_t x;
+
+  if(d == SpillRow)
+   continue;
+
+  /* Without a drawn part, every row is the same. */
+  if(first && skip0 >= skip1)
+  {
+   memcpy(d + (size_t)dx0 * os, first + (size_t)dx0 * os, (size_t)(dx1 - dx0) * os * sizeof(uint32_t));
+   continue;
+  }
+
+  for(x = dx0; x < dx1; x++)
+  {
+   const uint32_t v = ScaleTmp[x];
+   uint32_t* const p = d + (size_t)x * os;
+   unsigned k;
+
+   if(x >= skip0 && x < skip1)
+   {
+    x = skip1 - 1;
+    continue;
+   }
+
+   for(k = 0; k < os; k++)
+    p[k] = v;
+  }
+  first = d;
+ }
+}
+
+/* Deinterlace "off" at scale above 1: the line's rows copied to the rows of
+ * the opposite field's line, as DrawLine() does at 1x. */
+static void MirrorLineScaled(const uint16_t out_line)
+{
+ const unsigned os = OutScale;
+ const int32_t mirror_line = (int32_t)out_line ^ 1;
+ const int32_t rect_end = espec->DisplayRect.y + espec->DisplayRect.h;
+
+ if(mirror_line >= espec->DisplayRect.y && mirror_line < rect_end)
+ {
+  const int32_t col_off = espec->DisplayRect.x * (int32_t)os;
+  const int32_t row_pix = espec->surface->w - col_off;
+  int32_t copy_pix = espec->LineWidths[out_line] * (int32_t)os;
+  unsigned r;
+
+  if(copy_pix > row_pix)
+   copy_pix = row_pix;
+
+  for(r = 0; r < os; r++)
+  {
+   const uint32_t* const src_row = MDFN_Surface_Line(espec->surface, (int32_t)(out_line * os + r), SpillRow);
+   uint32_t* const dst_row = MDFN_Surface_Line(espec->surface, (int32_t)(mirror_line * os + r), SpillRow);
+
+   if(copy_pix > 0 && src_row != SpillRow && dst_row != SpillRow)
+    memcpy(dst_row + col_off, src_row + col_off, (size_t)copy_pix * sizeof(uint32_t));
+  }
+  espec->LineWidths[mirror_line] = espec->LineWidths[out_line];
+ }
+}
+#endif
+
 // Apply the improved-mesh-transparency overlay to a freshly-composited
 // scanline. For each pixel where the mesh side-buffer has a non-zero
 // texel, decode it (RGB direct or paletted-via-CRAM, the same way
@@ -4404,6 +5024,19 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
  /* Pixels the row can take: the whole line for the core's surface, a
   * frontend-lent window's width otherwise. */
  int32_t cw = espec->surface->w;
+#ifdef HAVE_VDP1_HWR
+ /* Enlarged output: the line is drawn at its original size into ScaleTmp
+  * first; where DrawLineWide() draws the mixed span itself, wide_x0 is its
+  * original x position. */
+ bool wide_done = false;
+ int32_t wide_x0 = 0;
+
+ if(MDFN_UNLIKELY(OutScale > 1))
+ {
+  target = ScaleTmp;
+  cw = 704;
+ }
+#endif
 
  // Invalidate LB clean flags whenever w changes -- a flag means
  // "buffer is zero in [0, LB_cleaned_w)", and after a width change
@@ -4981,6 +5614,19 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
      special = MIXIT_SPECIAL_HIRES_CRAM12;
    }
    MixIt[rbgdualen][special][CCRTMD][CCMD](target + tvxo, vdp2_line, ow, back_rgb24, blursrc);
+#ifdef HAVE_VDP1_HWR
+   /* Enlarged sprite rows from the VDP1 GPU renderer: mixed again, once for
+    * each output row.  Not for gradation (which also reads neighbouring
+    * pixels), the 31 kHz modes, 8bpp framebuffers, or the other field's
+    * VDP1 line of the progressive deinterlacer. */
+   if(MDFN_UNLIKELY(OutScale > 1) && !(HRes & 0x4) && special != MIXIT_SPECIAL_GRAD && ow == (int32_t)w &&
+      LIB[vdp2_line].vdp1_wide_seq && !LIB[vdp2_line].vdp1_hires8 &&
+      !((ConsumerDeinterlaceMode == VDP2_DEINT_PROGRESSIVE) && espec->InterlaceOn && (InterlaceMode == IM_DOUBLE) && field && LIB[vdp2_line].vdp1_alt_valid))
+   {
+    wide_x0 = (int32_t)(target - ScaleTmp) + tvxo;
+    wide_done = DrawLineWide(out_line, vdp2_line, w, (unsigned)wide_x0, target + tvxo, MixIt[rbgdualen][special][CCRTMD][CCMD], back_rgb24, blursrc);
+   }
+#endif
    // RGB-to-output byte-swap now folded into MixIt's terminal store
    // (single bswap+shr per pixel at a register that already holds the
    // value, instead of a separate read-modify-write pass over the row).
@@ -5018,6 +5664,19 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
   else
    MosaicVCount++;
  }
+
+#ifdef HAVE_VDP1_HWR
+ /* Enlarged output: everything from the 1x line not drawn already.  No
+  * horizontal blend at this size. */
+ if(MDFN_UNLIKELY(OutScale > 1))
+ {
+  EnlargeLine(out_line, espec->LineWidths[out_line], wide_done ? wide_x0 : 0, wide_done ? wide_x0 + (int32_t)w : 0);
+
+  if(MDFN_UNLIKELY(ConsumerDeinterlaceMode == VDP2_DEINT_OFF) && espec->InterlaceOn)
+   MirrorLineScaled(out_line);
+  return;
+ }
+#endif
 
  //
  //
@@ -5423,6 +6082,17 @@ void VDP2REND_GetGunXTranslation(const bool clock28m, int32_t* sn, int32_t* on, 
 
 void VDP2REND_SetGetVideoParams(struct MDFNGI* gi, const bool caspect, const int sls, const int sle, const bool show_h_overscan, const bool dohblend)
 {
+ /* Fixed for the game once the VDP1 GPU renderer has been brought up; the
+  * render thread first reads it after the DRAW_LINE command that follows,
+  * whose queue push publishes it. */
+ OutScale = VDP1_HWR_OutScale();
+ if(OutScale > OUT_SCALE_MAX)
+  OutScale = OUT_SCALE_MAX;
+#ifdef HAVE_VDP1_HWR
+ WideBrute = (getenv("MDFN_SS_VDP2_WIDE_BRUTE") != NULL);
+ WideLines = 0;
+ WidePix[0] = WidePix[1] = 0;
+#endif
  CorrectAspect = caspect;
  ShowHOverscan = show_h_overscan;
  DoHBlend = dohblend;
@@ -5469,6 +6139,13 @@ void VDP2REND_Kill(void)
   retro_eventcount_free(&WakeEvent);
   retro_eventcount_free(&DrainEvent);
  }
+#endif
+#ifdef HAVE_VDP1_HWR
+ /* The render thread is gone; its counters are safe to read. */
+ if(OutScale > 1)
+  log_cb(RETRO_LOG_INFO, "[VDP2] output scale %u: %llu lines with enlarged sprite rows, %.1f%% of their output pixels mixed again (the rest copied from the 1x line)%s\n",
+	OutScale, (unsigned long long)WideLines, WidePix[0] ? 100.0 * (double)WidePix[1] / (double)WidePix[0] : 0.0, WideBrute ? "; MDFN_SS_VDP2_WIDE_BRUTE set: every pixel mixed" : "");
+ OutScale = 1;
 #endif
 }
 
@@ -5520,6 +6197,36 @@ void VDP2REND_EndFrame(void)
    * holds no earlier frame to fall back on. */
   const int32_t fill = espec->surface->w;
 
+#ifdef HAVE_VDP1_HWR
+  /* Enlarged output: each line's rows. */
+  if(MDFN_UNLIKELY(OutScale > 1))
+  {
+   do
+   {
+    unsigned f, r;
+
+    for(f = 0; f < (progressive ? 2u : 1u); f++)
+    {
+     uint16_t out_line = NextOutLine;
+
+     if(progressive)
+      out_line = (NextOutLine << 1) | f;
+     else if(espec->InterlaceOn)
+      out_line = (out_line << 1) | espec->InterlaceField;
+
+     for(r = 0; r < OutScale; r++)
+     {
+      uint32_t* target = MDFN_Surface_Line(espec->surface, (int32_t)(out_line * OutScale + r), SpillRow);
+
+      if(target != SpillRow)
+       MDFN_FastArraySet(target, MAKECOLOR(0, 0, 0, 0), fill);
+     }
+     espec->LineWidths[out_line] = 4;
+    }
+   } while(++NextOutLine < VisibleLines);
+  }
+  else
+#endif
   do
   {
    if(progressive)

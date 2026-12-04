@@ -52,6 +52,7 @@
 #include "../mdfn_gameinfo.h"
 
 #include "ss.h"   /* SS_EVENT_DISABLED_TS */
+#include "vdp1_hwr.h"   /* VDP1_HWR_OutScale */
 
 /* trio_snprintf was just `#define trio_snprintf snprintf` in the C++
    build's mednafen.h shim; use snprintf directly. */
@@ -1073,6 +1074,25 @@ static void crosshair_plot(MDFN_Surface *surface, uint32_t *lpix,
    lpix[x] = MAKECOLOR(nr, ng, nb, 0);
 }
 
+/* Pixels xmin to xmax of line y of the crosshair, as os by os blocks. */
+static void crosshair_plot_scaled(MDFN_Surface *surface, int32_t xmin, int32_t xmax, int32_t y,
+                                  unsigned os, int chair_r, int chair_g, int chair_b)
+{
+   unsigned r;
+
+   for(r = 0; r < os; r++)
+   {
+      uint32_t *lpix = MDFN_Surface_Line(surface, y * (int32_t)os + (int32_t)r, gun_spill);
+      int32_t x;
+
+      if(lpix == gun_spill)
+         continue;
+
+      for(x = xmin * (int32_t)os; x < (xmax + 1) * (int32_t)os; x++)
+         crosshair_plot(surface, lpix, x, y, chair_r, chair_g, chair_b);
+   }
+}
+
 static void IODevice_Gun_Power(IODevice *self_)
 {
    IODevice_Gun *self = (IODevice_Gun *)self_;
@@ -1183,6 +1203,9 @@ static void IODevice_Gun_StateAction(IODevice *self_, StateMem *sm, const unsign
 static void IODevice_Gun_Draw(IODevice *self_, MDFN_Surface *surface, const MDFN_Rect *drect, const int32_t *lw, int ifield, int32_t gun_x_sn, int32_t gun_x_on, int32_t gun_x_d)
 {
    IODevice_Gun *self = (IODevice_Gun *)self_;
+   /* The crosshair is worked out in original units; above 1 each of its
+    * pixels is a block of the enlarged picture. */
+   const unsigned os = VDP1_HWR_OutScale();
 
    switch(setting_gun_crosshair)
    {
@@ -1217,11 +1240,16 @@ static void IODevice_Gun_Draw(IODevice *self_, MDFN_Surface *surface, const MDFN
 
             xmin = ((int32_t)(drect->x) > (int32_t)(xmin) ? (int32_t)(drect->x) : (int32_t)(xmin));
             xmax = ((int32_t)(drect->x + lw[y] - 1) < (int32_t)(xmax) ? (int32_t)(drect->x + lw[y] - 1) : (int32_t)(xmax));
-            if(xmax > surface->w - 1)
-               xmax = surface->w - 1;
+            if(xmax > surface->w / (int32_t)os - 1)
+               xmax = surface->w / (int32_t)os - 1;
 
-            for(x = xmin; x <= xmax; x++)
-               crosshair_plot(surface, lpix, x, y, self->chair_r, self->chair_g, self->chair_b);
+            if(os == 1)
+            {
+               for(x = xmin; x <= xmax; x++)
+                  crosshair_plot(surface, lpix, x, y, self->chair_r, self->chair_g, self->chair_b);
+            }
+            else
+               crosshair_plot_scaled(surface, xmin, xmax, y, os, self->chair_r, self->chair_g, self->chair_b);
          }
       }
       break;
@@ -1251,11 +1279,16 @@ static void IODevice_Gun_Draw(IODevice *self_, MDFN_Surface *surface, const MDFN
 
             xmin = ((int32_t)(drect->x) > (int32_t)(xmin) ? (int32_t)(drect->x) : (int32_t)(xmin));
             xmax = ((int32_t)(drect->x + lw[y] - 1) < (int32_t)(xmax) ? (int32_t)(drect->x + lw[y] - 1) : (int32_t)(xmax));
-            if(xmax > surface->w - 1)
-               xmax = surface->w - 1;
+            if(xmax > surface->w / (int32_t)os - 1)
+               xmax = surface->w / (int32_t)os - 1;
 
-            for(x = xmin; x <= xmax; x++)
-               crosshair_plot(surface, lpix, x, y, self->chair_r, self->chair_g, self->chair_b);
+            if(os == 1)
+            {
+               for(x = xmin; x <= xmax; x++)
+                  crosshair_plot(surface, lpix, x, y, self->chair_r, self->chair_g, self->chair_b);
+            }
+            else
+               crosshair_plot_scaled(surface, xmin, xmax, y, os, self->chair_r, self->chair_g, self->chair_b);
          }
       }
       break;

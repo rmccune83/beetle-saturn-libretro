@@ -160,6 +160,11 @@ extern void VDP2_SetDeinterlaceMode(unsigned mode);
 #ifdef NEED_DEINTERLACER
 static bool PrevInterlaced;
 static Deinterlacer deint;
+#ifdef HAVE_VDP1_HWR
+/* Enlarged output: sub-rows 1 to 7 of each line, deinterlaced on their own
+ * (deint takes sub-row 0); see deint_process(). */
+static Deinterlacer deint_sub[7];
+#endif
 #else
 /* Two uses of PrevInterlaced in retro_run's frame-emit path
  * (cur_height calculation and the pix pointer offset) are intentionally
@@ -172,10 +177,22 @@ static const bool PrevInterlaced = false;
 
 static MDFN_Surface *surf = NULL;
 
+/* How many times larger than the original the picture is, in each
+ * direction: above 1 when the VDP1 GPU renderer draws for display.  Each
+ * scanout line is then out_scale rows of the surface, out_scale times as
+ * wide; LineWidths and DisplayRect stay in original units, and everything
+ * reported to the frontend is multiplied here.  Fixed while a game is
+ * loaded. */
+static unsigned out_scale = 1;
+
 static void alloc_surface(void)
 {
-  uint32_t width  = MEDNAFEN_CORE_GEOMETRY_MAX_W;
-  uint32_t height = MEDNAFEN_CORE_GEOMETRY_MAX_H;
+  uint32_t width;
+  uint32_t height;
+
+  out_scale = VDP1_HWR_OutScale();
+  width     = MEDNAFEN_CORE_GEOMETRY_MAX_W * out_scale;
+  height    = MEDNAFEN_CORE_GEOMETRY_MAX_H * out_scale;
 
   // The MDFN_PixelFormat construction is gone; the new surface API
   // (ported in from beetle-psx-libretro) hard-codes a single
@@ -185,6 +202,85 @@ static void alloc_surface(void)
   MDFN_Surface_Delete(surf);
   surf = MDFN_Surface_New(width, height, width);
 }
+
+#ifdef NEED_DEINTERLACER
+static void deint_set_type(unsigned dt)
+{
+   Deinterlacer_SetType(&deint, dt);
+#ifdef HAVE_VDP1_HWR
+   {
+      unsigned i;
+      for (i = 0; i < sizeof(deint_sub) / sizeof(deint_sub[0]); i++)
+         Deinterlacer_SetType(&deint_sub[i], dt);
+   }
+#endif
+}
+
+static void deint_clear_state(void)
+{
+   Deinterlacer_ClearState(&deint);
+#ifdef HAVE_VDP1_HWR
+   {
+      unsigned i;
+      for (i = 0; i < sizeof(deint_sub) / sizeof(deint_sub[0]); i++)
+         Deinterlacer_ClearState(&deint_sub[i]);
+   }
+#endif
+}
+
+static void deint_process(EmulateSpecStruct *spec)
+{
+#ifdef HAVE_VDP1_HWR
+   if (out_scale > 1)
+   {
+      /* Each line is out_scale rows.  Each sub-row r is deinterlaced on its
+       * own, through a view of the surface that starts at row r and has
+       * out_scale times the pitch: within the view the layout is the 1x
+       * interlaced one, with lines out_scale times as wide, so every
+       * deinterlacer works unchanged.  Each sub-row has its own
+       * deinterlacer, which keeps that sub-row's previous field.  Only the
+       * core's own surface gets here (interlaced frames aren't lent at
+       * this size). */
+      const MDFN_Surface *s = spec->surface;
+      const int32_t       y0 = spec->DisplayRect.y;
+      const int32_t       y1 = spec->DisplayRect.y + spec->DisplayRect.h;
+      int32_t             lw[MEDNAFEN_CORE_GEOMETRY_MAX_H];
+      MDFN_Rect           rect;
+      int32_t             k;
+      unsigned            r;
+
+      if (y0 < 0 || y1 > MEDNAFEN_CORE_GEOMETRY_MAX_H)
+         return;
+
+      lw[0] = (int32_t)((uint32_t)spec->LineWidths[0] * out_scale);
+      for (k = y0; k < y1; k++)
+         lw[k] = (int32_t)((uint32_t)spec->LineWidths[k] * out_scale);
+
+      rect = spec->DisplayRect;
+      for (r = 0; r < out_scale; r++)
+      {
+         MDFN_Surface view = *s;
+
+         view.pixels     = s->pixels + (size_t)r * s->pitchinpix;
+         view.pitchinpix = s->pitchinpix * (int32_t)out_scale;
+         view.h          = s->h / (int32_t)out_scale;
+
+         rect   = spec->DisplayRect;
+         rect.x = spec->DisplayRect.x * (int32_t)out_scale;
+         rect.w = view.w;
+
+         Deinterlacer_Process(r ? &deint_sub[r - 1] : &deint, &view, &rect, lw, spec->InterlaceField);
+      }
+
+      /* What the deinterlacers changed, back in original units. */
+      spec->LineWidths[0]  = lw[0] / (int32_t)out_scale;
+      spec->DisplayRect.x  = rect.x / (int32_t)out_scale;
+      return;
+   }
+#endif
+   Deinterlacer_Process(&deint, spec->surface, &spec->DisplayRect, spec->LineWidths, spec->InterlaceField);
+}
+#endif
 
 static void check_system_specs(void)
 {
@@ -271,6 +367,13 @@ void retro_init(void)
    // StateValid/PrevDRect_* and sets DeintType = DEINT_WEAVE, matching
    // the previous default-constructed Saturn Deinterlacer behaviour.
    Deinterlacer_Init(&deint);
+#ifdef HAVE_VDP1_HWR
+   {
+      unsigned i;
+      for (i = 0; i < sizeof(deint_sub) / sizeof(deint_sub[0]); i++)
+         Deinterlacer_Init(&deint_sub[i]);
+   }
+#endif
 #endif
 
    if (environ_cb(RETRO_ENVIRONMENT_GET_PERF_INTERFACE, &perf_cb))
@@ -363,6 +466,32 @@ static void check_variables(bool startup)
       if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value
             && !strcmp(var.value, "opengl"))
          setting_vdp1_renderer = VDP1_RENDERER_OPENGL;
+
+      var.key = "beetle_saturn_vdp1_scale";
+      var.value = NULL;
+      setting_vdp1_scale = 1;
+      if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+      {
+         /* "1x" to "8x" */
+         const int s = atoi(var.value);
+         if (s >= 1 && s <= 8)
+            setting_vdp1_scale = (unsigned)s;
+      }
+
+      var.key = "beetle_saturn_vdp1_fill_gaps";
+      var.value = NULL;
+      setting_vdp1_fill_gaps = (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value
+            && !strcmp(var.value, "enabled"));
+
+      var.key = "beetle_saturn_vdp1_triangles";
+      var.value = NULL;
+      setting_vdp1_triangles = (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value
+            && !strcmp(var.value, "enabled"));
+
+      var.key = "beetle_saturn_vdp1_mesh_blend";
+      var.value = NULL;
+      setting_vdp1_mesh_blend = (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value
+            && !strcmp(var.value, "enabled"));
 #endif
 
       /* The DSP JIT switches are startup-only.  Every decoded SCU
@@ -659,15 +788,15 @@ static void check_variables(bool startup)
        * outside the gate -- VDP2 is the GPU subsystem and independent
        * of the SW deinterlacer. */
       if (strcmp(var.value, "bob") == 0)
-         Deinterlacer_SetType(&deint, DEINT_BOB);
+         deint_set_type(DEINT_BOB);
       else if (strcmp(var.value, "bob_offset") == 0)
-         Deinterlacer_SetType(&deint, DEINT_BOB_OFFSET);
+         deint_set_type(DEINT_BOB_OFFSET);
       else if (strcmp(var.value, "fastmad") == 0)
-         Deinterlacer_SetType(&deint, DEINT_FASTMAD);
+         deint_set_type(DEINT_FASTMAD);
       else if (off || progressive)
-         Deinterlacer_SetType(&deint, DEINT_OFF);
+         deint_set_type(DEINT_OFF);
       else
-         Deinterlacer_SetType(&deint, DEINT_WEAVE);
+         deint_set_type(DEINT_WEAVE);
 #endif
    }
 
@@ -1350,7 +1479,7 @@ bool retro_load_game(const struct retro_game_info *info)
 
 #ifdef NEED_DEINTERLACER
    PrevInterlaced = false;
-   Deinterlacer_ClearState(&deint);
+   deint_clear_state();
 #endif
 
    input_init();
@@ -1491,6 +1620,11 @@ static MDFN_Surface *acquire_lent_surface(unsigned linevisfirst)
       return NULL;
    if (last_frame_interlaced && (!last_frame_settled || !interlace_lendable()))
       return NULL;
+   /* Enlarged output keeps each line's rows together, which a window
+    * folded for bob can't hold, and is deinterlaced through views of the
+    * whole surface; interlaced frames render into surf. */
+   if (last_frame_interlaced && out_scale > 1)
+      return NULL;
    if (h_mask || !game_width || !game_height)
       return NULL;
 
@@ -1514,7 +1648,7 @@ static MDFN_Surface *acquire_lent_surface(unsigned linevisfirst)
    lent_surf.w          = (int32_t)game_width;
    lent_surf.h          = (int32_t)game_height;
    lent_surf.pitchinpix = (int32_t)(fb.pitch / sizeof(uint32_t));
-   lent_surf.y0         = (int32_t)(linevisfirst << PrevInterlaced);
+   lent_surf.y0         = (int32_t)((linevisfirst << PrevInterlaced) * out_scale);
    /* Bob: one field at half height */
    lent_surf.fold       = (last_frame_interlaced && !PrevInterlaced) ? 1 : 0;
    lent_interlaced      = last_frame_interlaced;
@@ -1607,9 +1741,9 @@ void retro_run(void)
    if (spec.InterlaceOn && last_frame_settled)
    {
       if (!PrevInterlaced)
-         Deinterlacer_ClearState(&deint);
+         deint_clear_state();
 
-      Deinterlacer_Process(&deint, spec.surface, &spec.DisplayRect, spec.LineWidths, spec.InterlaceField);
+      deint_process(&spec);
 
       // PrevInterlaced governs whether the libretro output presents at
       // full interlaced height (true) or half-height (false). WEAVE,
@@ -1632,12 +1766,14 @@ void retro_run(void)
 #endif
    const void *fb      = NULL;
    const uint32_t *pix = surf->pixels;
-   size_t pitch        = FB_WIDTH * sizeof(uint32_t);
+   size_t pitch        = (size_t)surf->pitchinpix * sizeof(uint32_t);
 
+   /* rects[] and the scanline numbers are in original units; the frame
+    * pushed is out_scale times that in each direction. */
    hires_h_mode  = (rects[0] == 704) ? true : false;
-   overscan_mask = (h_mask >> 1) << hires_h_mode;
-   cur_width     = rects[0] - (h_mask << hires_h_mode);
-   cur_height    = (linevislast + 1 - linevisfirst) << PrevInterlaced;
+   overscan_mask = ((h_mask >> 1) << hires_h_mode) * out_scale;
+   cur_width     = (rects[0] - (h_mask << hires_h_mode)) * out_scale;
+   cur_height    = ((linevislast + 1 - linevisfirst) << PrevInterlaced) * out_scale;
 
    if (cur_width != game_width || cur_height != game_height)
    {
@@ -1645,15 +1781,15 @@ void retro_run(void)
 
       // Change frontend resolution using base width/height (+ overscan adjustments).
       // This avoids inconsistent frame scales when game switches between interlaced and non-interlaced modes.
-      av_info.geometry.base_width    = 352 - h_mask;
-      av_info.geometry.base_height   = linevislast + 1 - linevisfirst;
-      av_info.geometry.max_width     = MEDNAFEN_CORE_GEOMETRY_MAX_W;
-      av_info.geometry.max_height    = MEDNAFEN_CORE_GEOMETRY_MAX_H;
+      av_info.geometry.base_width    = (352 - h_mask) * out_scale;
+      av_info.geometry.base_height   = (linevislast + 1 - linevisfirst) * out_scale;
+      av_info.geometry.max_width     = MEDNAFEN_CORE_GEOMETRY_MAX_W * out_scale;
+      av_info.geometry.max_height    = MEDNAFEN_CORE_GEOMETRY_MAX_H * out_scale;
       av_info.geometry.aspect_ratio  = 352.0f / ((is_pal) ? 256.0f : 240.0f);
       av_info.geometry.aspect_ratio *= 6.0f / 7.0f;
 
       /* Corrections for croppings */
-      av_info.geometry.aspect_ratio *= ((is_pal) ? 288.0f : 240.0f) / av_info.geometry.base_height;
+      av_info.geometry.aspect_ratio *= ((is_pal) ? 288.0f : 240.0f) / (float)(linevislast + 1 - linevisfirst);
       av_info.geometry.aspect_ratio /= 352.0f / (352 - h_mask);
 
       environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &av_info);
@@ -1661,7 +1797,8 @@ void retro_run(void)
       game_width  = cur_width;
       game_height = cur_height;
 
-      input_set_geometry(cur_width, cur_height);
+      /* Pointer and light gun positions are in original units. */
+      input_set_geometry(cur_width / out_scale, cur_height / out_scale);
    }
 
    if (lent)
@@ -1677,7 +1814,7 @@ void retro_run(void)
    }
    else
    {
-      pix += surf->pitchinpix * (linevisfirst << PrevInterlaced) + overscan_mask;
+      pix += (size_t)surf->pitchinpix * ((linevisfirst << PrevInterlaced) * out_scale) + overscan_mask;
       fb   = pix;
       video_cb(fb, game_width, game_height, pitch);
    }
@@ -1810,6 +1947,11 @@ void retro_get_system_av_info(struct retro_system_av_info *info)
       ar /= 352.0f / (352 - h_mask);
       info->geometry.aspect_ratio = ar;
    }
+   /* Enlarged output (out_scale is set when the game is loaded). */
+   info->geometry.base_width  *= out_scale;
+   info->geometry.base_height *= out_scale;
+   info->geometry.max_width   *= out_scale;
+   info->geometry.max_height  *= out_scale;
 
    if (pal_region)
       info->timing.fps            = 49.92012779552716;
@@ -1865,6 +2007,13 @@ void retro_deinit(void)
 
 #ifdef NEED_DEINTERLACER
    Deinterlacer_Cleanup(&deint);
+#ifdef HAVE_VDP1_HWR
+   {
+      unsigned i;
+      for (i = 0; i < sizeof(deint_sub) / sizeof(deint_sub[0]); i++)
+         Deinterlacer_Cleanup(&deint_sub[i]);
+   }
+#endif
 #endif
 
    libretro_supports_bitmasks          = false;
