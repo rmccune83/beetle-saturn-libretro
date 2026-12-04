@@ -58,6 +58,7 @@ extern uint32_t IBufferCount;
 #include "smpc.h"
 #include "cdb.h"
 #include "vdp1.h"
+#include "vdp1_hwr.h"
 #include "vdp2.h"
 #include "scu.h"
 #include "cart.h"
@@ -1684,6 +1685,7 @@ static MDFN_COLD void Cleanup(void)
 {
  CART_Kill();
 
+ VDP1_HWR_Kill();
  VDP1_Kill();
  VDP2_Kill();
  SOUND_Kill();
@@ -2025,6 +2027,13 @@ bool MDFN_COLD InitCommon(const unsigned cpucache_emumode, const unsigned horrib
       SCU_Init();
       SMPC_Init(smpc_area, MasterClock, is_stv);
       VDP1_Init();
+      VDP1_HWR_Init(setting_vdp1_renderer, setting_vdp1_scale, setting_vdp1_fill_gaps,
+            setting_vdp1_triangles, setting_vdp1_mesh_blend);
+      /* The improved-mesh side buffer takes mesh pixels out of the main
+       * framebuffer, which the GPU renderer has to match; its own
+       * mesh_blend does that job when the picture is enlarged. */
+      if (VDP1_HWR_Active)
+         VDP1_SetMeshImproved(false);
       if (!VDP2_Init(PAL, vdp2_affinity))
       {
          log_cb(RETRO_LOG_ERROR, "Unable to start VDP2 render thread.\n");

@@ -39,5 +39,11 @@ extern bool setting_jit_scsp;
 extern bool setting_sh2_jit;
 extern int  setting_sh2_interleave;
 extern int  setting_cpucache_override;   /* -1 = per-game database; else a CPUCACHE_EMUMODE_* value */   /* 0 = exact (per instruction); else cycles the master may run ahead of the slave */
+/* VDP1 GPU renderer (vdp1_hwr.h); read when a game is loaded. */
+extern unsigned setting_vdp1_renderer;   /* VDP1_RENDERER_* */
+extern unsigned setting_vdp1_scale;      /* 1: compare against the software renderer only */
+extern bool setting_vdp1_fill_gaps;
+extern bool setting_vdp1_triangles;
+extern bool setting_vdp1_mesh_blend;
 
 #endif

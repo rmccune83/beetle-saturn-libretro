@@ -12,6 +12,14 @@ ifeq ($(NEED_THREADING), 1)
    FLAGS += -DWANT_THREADING -DHAVE_THREADS
 endif
 
+# VDP1 GPU renderer: needs its own render thread, and an offscreen
+# OpenGL context (WGL or EGL, loaded at run time; nothing is linked).
+ifeq ($(HAVE_VDP1_HWR), 1)
+ifeq ($(NEED_THREADING), 1)
+   FLAGS += -DHAVE_VDP1_HWR
+endif
+endif
+
 ifeq ($(NEED_DEINTERLACER), 1)
    FLAGS += -DNEED_DEINTERLACER
 endif
@@ -165,6 +173,13 @@ SOURCES_C += 	 $(LIBRETRO_COMM_DIR)/formats/mpeg1/rmpeg1_ps.c \
 		 $(LIBRETRO_COMM_DIR)/time/rtime.c \
 		 $(LIBRETRO_COMM_DIR)/features/features_cpu.c
 
+endif
+
+ifeq ($(HAVE_VDP1_HWR), 1)
+ifeq ($(NEED_THREADING), 1)
+SOURCES_C +=	 $(CORE_EMU_DIR)/vdp1_hwr.c \
+                 $(CORE_EMU_DIR)/vdp1_glctx.c
+endif
 endif
 
 ifeq ($(NEED_THREADING), 1)

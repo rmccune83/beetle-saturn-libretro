@@ -42,6 +42,10 @@
 **   RUNNER_PRESS=N:B        hold joypad button B (RETRO_DEVICE_ID_JOYPAD_*
 **                           number) on port 0 for frames N..N+9.
 **   RUNNER_VERBOSE=1        pass the core's info-level log through.
+**   RUNNER_REALTIME=1       Windows: leave the core's time() alone.  By
+**                           default its imports of time() are pinned to
+**                           the clock faketime.c gives, there being no
+**                           LD_PRELOAD on Windows.
 **
 ** Profiling: perf record -F 499 -D 40000 -- ./runner ... 7200 skips the
 ** BIOS boot and records the attract mode.
@@ -63,6 +67,58 @@
 #include <stdarg.h>
 #include <time.h>
 #include "libretro.h"
+
+#if defined(_WIN32)
+/* Windows has no LD_PRELOAD, so faketime.so's job is done here: the
+ * core's own imports of time() are pointed at a fixed clock (the same
+ * second faketime.c returns), which makes the SMPC auto-RTC, and with
+ * it the whole run, reproducible.  RUNNER_REALTIME=1 leaves them be. */
+static __time64_t __cdecl fake_time64(__time64_t* t) { __time64_t v = 1000000000; if(t) *t = v; return v; }
+static __time32_t __cdecl fake_time32(__time32_t* t) { __time32_t v = 1000000000; if(t) *t = v; return v; }
+
+static int pin_clock(HMODULE mod)
+{
+ BYTE* const base = (BYTE*)mod;
+ const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)(base + ((const IMAGE_DOS_HEADER*)base)->e_lfanew);
+ const IMAGE_DATA_DIRECTORY* dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+ const IMAGE_IMPORT_DESCRIPTOR* imp;
+ int patched = 0;
+
+ if(!dir->VirtualAddress)
+  return 0;
+
+ for(imp = (const IMAGE_IMPORT_DESCRIPTOR*)(base + dir->VirtualAddress); imp->Name; imp++)
+ {
+  const IMAGE_THUNK_DATA* names = (const IMAGE_THUNK_DATA*)(base + (imp->OriginalFirstThunk ? imp->OriginalFirstThunk : imp->FirstThunk));
+  IMAGE_THUNK_DATA* slots = (IMAGE_THUNK_DATA*)(base + imp->FirstThunk);
+
+  for(; names->u1.AddressOfData; names++, slots++)
+  {
+   const char* fn;
+   void* repl = NULL;
+   DWORD old;
+
+   if(IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal))
+    continue;
+
+   fn = (const char*)((const IMAGE_IMPORT_BY_NAME*)(base + names->u1.AddressOfData))->Name;
+   if(!strcmp(fn, "_time64") || (sizeof(time_t) == 8 && !strcmp(fn, "time")))
+    repl = (void*)fake_time64;
+   else if(!strcmp(fn, "_time32") || (sizeof(time_t) == 4 && !strcmp(fn, "time")))
+    repl = (void*)fake_time32;
+
+   if(repl && VirtualProtect(&slots->u1.Function, sizeof(slots->u1.Function), PAGE_READWRITE, &old))
+   {
+    slots->u1.Function = (ULONG_PTR)repl;
+    VirtualProtect(&slots->u1.Function, sizeof(slots->u1.Function), old, &old);
+    patched++;
+   }
+  }
+ }
+
+ return patched;
+}
+#endif
 
 /* Monotonic clock; MinGW lacks clock_gettime, clock() is fine at these lengths. */
 static void now_mono(struct timespec* ts)
@@ -324,6 +380,10 @@ int main(int argc, char** argv)
  }
  h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
  if(!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+#if defined(_WIN32)
+ if(!getenv("RUNNER_REALTIME") && !pin_clock((HMODULE)h))
+  fprintf(stderr, "warning: no time() import found to pin; the run may not be reproducible\n");
+#endif
  SYM(retro_set_environment) SYM(retro_set_video_refresh) SYM(retro_set_audio_sample) SYM(retro_set_audio_sample_batch)
  SYM(retro_set_input_poll) SYM(retro_set_input_state) SYM(retro_init) SYM(retro_deinit) SYM(retro_load_game)
  SYM(retro_run) SYM(retro_unload_game) SYM(retro_get_system_av_info) SYM(retro_serialize_size) SYM(retro_serialize)

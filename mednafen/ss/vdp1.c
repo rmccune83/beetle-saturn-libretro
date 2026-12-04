@@ -41,6 +41,7 @@
 #include <string.h>
 #include "vdp1.h"
 #include "vdp1_common.h"
+#include "vdp1_hwr.h"
 
 /* ss.h and scu.h became C-includable in ba93ea6 (the SS-core
    omnibus), so include them directly instead of localising the
@@ -240,6 +241,9 @@ void VDP1_Reset(bool powering_up)
   VDP1_LocalX = 0;
   VDP1_LocalY = 0;
  }
+
+ if(MDFN_UNLIKELY(VDP1_HWR_Active))
+  VDP1_HWR_Invalidate();
 
  FBDrawWhich = 0;
  VDP1_FBDrawWhichPtr = VDP1_FB[FBDrawWhich];
@@ -723,6 +727,8 @@ static INLINE void DoDrawing(void)
     if(MDFN_UNLIKELY((CommandData[0] & 0xF) >= 0xC))
     {
      DrawingActive = false;
+     if(MDFN_UNLIKELY(VDP1_HWR_Active))
+      VDP1_HWR_PassEnd(false);
      goto Breakout;
     }
     else
@@ -751,6 +757,12 @@ static INLINE void DoDrawing(void)
      VDP1_EAT_CLOCKS(command_table[CommandData[0] & 0xF](CommandData));
      if(!(CommandData[0] & 0x8))
      {
+      /* GPU renderer hooks: plain calls, after the setup clocks, so each
+         runs once per command even across suspends (no locals here: the
+         case labels of VDP1_EAT_CLOCKS would jump past them). */
+      if(MDFN_UNLIKELY(VDP1_HWR_Active))
+       VDP1_HWR_CmdBegin(CommandData);
+
       for(;;)
       {
        int32_t cycles;
@@ -762,12 +774,17 @@ static INLINE void DoDrawing(void)
 
        VDP1_EAT_CLOCKS(cycles);
       }
+
+      if(MDFN_UNLIKELY(VDP1_HWR_Active))
+       VDP1_HWR_CmdEnd(CommandData);
      }
     }
    }
    else if(MDFN_UNLIKELY(CommandData[0] & 0x8000))
    {
     DrawingActive = false;
+    if(MDFN_UNLIKELY(VDP1_HWR_Active))
+     VDP1_HWR_PassEnd(false);
 
     EDSR |= 0x2;	// TODO: Does EDSR reflect IRQ out status?
 
@@ -844,6 +861,10 @@ sscpu_timestamp_t VDP1_Update(sscpu_timestamp_t timestamp)
 
 static void StartDrawing(void)
 {
+ /* A new drawing start request interrupts drawing in progress. */
+ if(MDFN_UNLIKELY(VDP1_HWR_Active) && DrawingActive)
+  VDP1_HWR_PassEnd(true);
+
  // On draw start, clear CEF.
  EDSR &= ~0x2;
 
@@ -853,6 +874,9 @@ static void StartDrawing(void)
  CommandPhase = 0;
 
  CycleCounter = VDP1_UpdateTimingGran;
+
+ if(MDFN_UNLIKELY(VDP1_HWR_Active))
+  VDP1_HWR_PassBegin();
 }
 
 void VDP1_SetHBVB(const sscpu_timestamp_t event_timestamp, const bool new_hb_status, const bool new_vb_status)
@@ -949,7 +973,11 @@ void VDP1_SetHBVB(const sscpu_timestamp_t event_timestamp, const bool new_hb_sta
      VDP1_VRAM[0] = 0x8000;
 
     if(DrawingActive)
-     DrawingActive = false;
+    {
+     DrawingActive = false;	/* Aborted by the swap. */
+     if(MDFN_UNLIKELY(VDP1_HWR_Active))
+      VDP1_HWR_PassEnd(true);
+    }
 
     FBDrawWhich = !FBDrawWhich;
     VDP1_FBDrawWhichPtr = VDP1_FB[FBDrawWhich];
@@ -1002,6 +1030,9 @@ void VDP1_SetHBVB(const sscpu_timestamp_t event_timestamp, const bool new_hb_sta
    }
 
    FBManualPending = false;
+
+   if(MDFN_UNLIKELY(VDP1_HWR_Active))
+    VDP1_HWR_FrameStart();
   }
  }
  vbcdpending |= old_vb_status ^ vb_status;
@@ -1221,6 +1252,9 @@ static INLINE void WriteReg(const unsigned which, const uint16_t value)
   case 0x1:	// VDP1_FBCR
 	VDP1_FBCR = value & 0x1F;
 	FBManualPending |= value & 0x2;
+
+	if(MDFN_UNLIKELY(VDP1_HWR_Active))
+	 VDP1_HWR_FBCRWrite();
 	break;
 
   case 0x2:	// PTMR
@@ -1248,6 +1282,8 @@ static INLINE void WriteReg(const unsigned which, const uint16_t value)
 	if(DrawingActive)
 	{
 	 DrawingActive = false;
+	 if(MDFN_UNLIKELY(VDP1_HWR_Active))
+	  VDP1_HWR_PassEnd(true);
 	 if(CycleCounter < 0)
 	  CycleCounter = 0;
 	 nt = SH7095_mem_timestamp + VDP1_IdleTimingGran;
@@ -1325,6 +1361,8 @@ MDFN_FASTCALL void VDP1_Write8_DB(uint32_t A, uint16_t DB)
 #else
   ((uint8_t*)VDP1_VRAM)[A ^ 1] = val_;
 #endif
+  if(MDFN_UNLIKELY(VDP1_HWR_Active))
+   VDP1_HWR_VRAMWrite(A >> 1);
   return;
  }
 
@@ -1343,6 +1381,8 @@ MDFN_FASTCALL void VDP1_Write8_DB(uint32_t A, uint16_t DB)
 #else
   ((uint8_t*)VDP1_FB[FBDrawWhich])[fbo_ ^ 1] = val_;
 #endif
+  if(MDFN_UNLIKELY(VDP1_HWR_Active))
+   VDP1_HWR_FBWrite();
   return;
  }
 
@@ -1356,6 +1396,8 @@ MDFN_FASTCALL void VDP1_Write16_DB(uint32_t A, uint16_t DB)
  if(A < 0x80000)
  {
   VDP1_VRAM[A >> 1] = DB;
+  if(MDFN_UNLIKELY(VDP1_HWR_Active))
+   VDP1_HWR_VRAMWrite(A >> 1);
   return;
  }
 
@@ -1367,6 +1409,8 @@ MDFN_FASTCALL void VDP1_Write16_DB(uint32_t A, uint16_t DB)
    FBA = (FBA & 0x1FF) | ((FBA << 1) & 0x3FC00) | ((FBA >> 8) & 0x200);
 
   VDP1_FB[FBDrawWhich][(FBA >> 1) & 0x1FFFF] = DB;
+  if(MDFN_UNLIKELY(VDP1_HWR_Active))
+   VDP1_HWR_FBWrite();
   return;
  }
 
@@ -1585,6 +1629,9 @@ void VDP1_StateAction(StateMem* sm, const unsigned load, const bool data_only)
 
  if(load)
  {
+  if(MDFN_UNLIKELY(VDP1_HWR_Active))
+   VDP1_HWR_Invalidate();
+
   /* A side buffer the state left out starts from what its feature
    * would hold on a fresh frame: the field the main framebuffer has,
    * and no mesh pixels. */

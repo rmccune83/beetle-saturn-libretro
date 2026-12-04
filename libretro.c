@@ -40,6 +40,7 @@
 #include "mednafen/ss/smpc.h"
 #include "mednafen/ss/stvio.h"
 #include "mednafen/ss/vdp1.h"
+#include "mednafen/ss/vdp1_hwr.h"
 #include "mednafen/ss/vdp2_deinterlace.h"
 /* vdp2.h's one entry point used here is forward-declared below
  * to keep this TU's include surface light -- vdp2.h would
@@ -345,6 +346,15 @@ static void check_variables(bool startup)
          if (!strcmp(var.value, "enabled"))
             cdimagecache = true;
       }
+
+      /* The VDP1 GPU renderer is brought up with the game, and sets the
+       * size of the output; read at startup only. */
+      var.key = "beetle_saturn_vdp1_renderer";
+      var.value = NULL;
+      setting_vdp1_renderer = VDP1_RENDERER_SOFTWARE;
+      if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value
+            && !strcmp(var.value, "opengl"))
+         setting_vdp1_renderer = VDP1_RENDERER_OPENGL;
 
       /* The DSP JIT switches are startup-only.  Every decoded SCU
        * ProgRAM[] / NextInstr entry encodes which dispatch scheme it
@@ -659,7 +669,9 @@ static void check_variables(bool startup)
       // bool. PlotPixel reads it inside its MeshEn=true template
       // path. Called from the same thread that runs SH-2 / VDP1
       // rasterisation, so no synchronisation needed.
-      VDP1_SetMeshImproved(strcmp(var.value, "enabled") == 0);
+      // Off while the VDP1 GPU renderer runs: it has to match the main
+      // framebuffer, which the side buffer takes mesh pixels out of.
+      VDP1_SetMeshImproved(strcmp(var.value, "enabled") == 0 && !VDP1_HWR_Active);
    }
 
    var.key = "beetle_saturn_analog_stick_deadzone";
