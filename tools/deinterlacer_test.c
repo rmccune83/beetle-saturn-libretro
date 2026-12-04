@@ -167,7 +167,7 @@ static void test_still(int32_t w, int32_t h)
    fill_lw(lw, w);
    Deinterlacer_Init(&d);
    Deinterlacer_SetType(&d, DEINT_ADAPTIVE);
-   Deinterlacer_Reserve(&d, w, MAX_H);
+   Deinterlacer_Reserve(&d, w, MAX_H, 1);
 
    /* First field: the lines in between are the line above. */
    draw_field(s, &r, lw, false, -1, WHITE);
@@ -226,7 +226,7 @@ static void test_moving(int32_t w, int32_t h)
    fill_lw(lw, w);
    Deinterlacer_Init(&d);
    Deinterlacer_SetType(&d, DEINT_ADAPTIVE);
-   Deinterlacer_Reserve(&d, w, MAX_H);
+   Deinterlacer_Reserve(&d, w, MAX_H, 1);
 
    for (n = 0; n < 16; n++)
    {
@@ -289,7 +289,7 @@ static void test_no_alloc(unsigned type, const char *name)
 
    Deinterlacer_Init(&d);
    Deinterlacer_SetType(&d, type);
-   ok = Deinterlacer_Reserve(&d, 704, MAX_H);
+   ok = Deinterlacer_Reserve(&d, 704, MAX_H, 1);
    sprintf(msg, "%s: history reserved for 704 x 576", name);
    CHECK(ok, msg);
 
@@ -320,7 +320,7 @@ static void test_no_alloc(unsigned type, const char *name)
    Deinterlacer_Cleanup(&d);
    Deinterlacer_Init(&d);
    Deinterlacer_SetType(&d, type);
-   Deinterlacer_Reserve(&d, 352, 480);
+   Deinterlacer_Reserve(&d, 352, 480, 1);
    before = allocs;
    r.x = 0; r.y = 0; r.w = 704; r.h = 480;
    fill_lw(lw, 704);
@@ -360,7 +360,7 @@ static void test_widen(void)
    fill_lw(lw, w);
    Deinterlacer_Init(&d);
    Deinterlacer_SetType(&d, DEINT_ADAPTIVE);
-   Deinterlacer_Reserve(&d, w, MAX_H);
+   Deinterlacer_Reserve(&d, w, MAX_H, 1);
    for (n = 0; n < 6; n++)
    {
       draw_field(s, &r, lw, (n & 1) != 0, -1, WHITE);
@@ -394,6 +394,220 @@ static void test_widen(void)
    free_surface(s);
 }
 
+/* Enlarged output through Deinterlacer_ProcessRows: lines of @N rows, @N
+ * pixels per original pixel; widths and the rectangle in original units.
+ * Each row of the picture differs from the others. */
+#define RW0 176   /* original pixels */
+#define RH  64    /* lines */
+
+/* Bar only in the first row of each line (detail finer than a line) */
+static bool thin_bar;
+
+static uint32_t rows_scene(int32_t x, int32_t line, int32_t r, int32_t N, int32_t bar_x, int32_t dot)
+{
+   const int32_t ox = x / N;   /* original pixel */
+   if (bar_x >= 0 && ox >= bar_x && ox < bar_x + 4 && (!thin_bar || r == 0))
+      return WHITE;
+   if (dot >= 0 && ox == dot)
+      return 0;
+   return texture(x, line * N + r) & 0xC0C0C0C0u;
+}
+
+static void rows_draw(MDFN_Surface *s, int32_t N, bool field, int32_t bar_x, int32_t dot)
+{
+   int32_t k, r, x;
+   for (k = 0; k < RH / 2; k++)
+   {
+      const int32_t line = 2 * k + (int32_t)field;
+      for (r = 0; r < N; r++)
+      {
+         uint32_t *row = s->pixels + (size_t)(line * N + r) * s->pitchinpix;
+         for (x = 0; x < RW0 * N; x++)
+            row[x] = rows_scene(x, line, r, N, bar_x, dot);
+      }
+   }
+}
+
+static uint32_t rows_px(const MDFN_Surface *s, int32_t N, int32_t line, int32_t r, int32_t x)
+{
+   return s->pixels[(size_t)(line * N + r) * s->pitchinpix + x];
+}
+
+/* What a moving pixel of in-between line @line, row @r, is: interpolated
+ * between the last row of the current field's line above and the first
+ * of the one below (the line itself where there is none). */
+static uint32_t rows_moving(const MDFN_Surface *s, int32_t N, int32_t line, int32_t r, int32_t x)
+{
+   const int32_t a = line > 0 ? line - 1 : line + 1;
+   const int32_t b = line + 1 < RH ? line + 1 : line - 1;
+   const uint32_t wb = (uint32_t)((256 * (r + 1) + (N + 1) / 2) / (N + 1));
+   return ad_lerp(rows_px(s, N, a, N - 1, x), rows_px(s, N, b, 0, x), wb);
+}
+
+static void test_rows(int32_t N)
+{
+   Deinterlacer  d;
+   MDFN_Surface *s = new_surface(RW0 * N, RH * N);
+   MDFN_Rect     rc;
+   int32_t       lw[MAX_H];
+   int32_t       n, line, r, x;
+   bool          weave = true, ghost = false, hole = false, agree = true, detail = true;
+   bool          beside = true, beyond = true;
+   unsigned long before;
+   char          msg[160];
+
+   rc.x = 0; rc.y = 0; rc.w = RW0; rc.h = RH;
+   fill_lw(lw, RW0);
+   Deinterlacer_Init(&d);
+   Deinterlacer_SetType(&d, DEINT_ADAPTIVE);
+   Deinterlacer_Reserve(&d, RW0 * N, MAX_H, N);
+
+   before = allocs;
+   /* A still picture. */
+   for (n = 0; n < 8; n++)
+   {
+      rows_draw(s, N, (n & 1) != 0, -1, -1);
+      Deinterlacer_ProcessRows(&d, s, &rc, lw, (n & 1) != 0, N);
+      hash_frame(s, &rc);
+      if (n >= 3)
+         for (line = 0; line < RH; line++)
+            for (r = 0; r < N; r++)
+               for (x = 0; x < RW0 * N; x++)
+                  if (rows_px(s, N, line, r, x) != rows_scene(x, line, r, N, -1, -1))
+                     weave = false;
+   }
+   sprintf(msg, "adaptive, lines of %d rows: a still picture comes out whole (weave)", (int)N);
+   CHECK(weave, msg);
+
+   /* A bar 4 original pixels wide, moving 3 a field. */
+   for (n = 8; n < 24; n++)
+   {
+      const bool    field = (n & 1) != 0;
+      const int32_t bar_x = 20 + 3 * n;
+
+      rows_draw(s, N, field, bar_x, -1);
+      Deinterlacer_ProcessRows(&d, s, &rc, lw, field, N);
+      hash_frame(s, &rc);
+      if (n < 11)
+         continue;
+      for (line = !field; line < RH; line += 2)
+      {
+         for (x = 0; x < RW0 * N; x++)
+         {
+            const int32_t ox = x / N;
+            const bool in_bar = ox >= bar_x && ox < bar_x + 4;
+            int from_p = 0, from_q = 0;
+            for (r = 0; r < N; r++)
+            {
+               const uint32_t v = rows_px(s, N, line, r, x);
+               const uint32_t p = rows_scene(x, line, r, N, bar_x - 3, -1);
+               const uint32_t qv = rows_moving(s, N, line, r, x);
+               if (!in_bar && v == WHITE)
+                  ghost = true;
+               if (in_bar && v != WHITE)
+                  hole = true;
+               if (p != qv)
+               {
+                  from_p += (v == p);
+                  from_q += (v == qv);
+               }
+            }
+            /* Every row from the same line. */
+            if (from_p && from_q)
+               agree = false;
+            if ((ox >= bar_x + 4 + 2 || ox < bar_x - 3 * 3 - 2))
+               for (r = 0; r < N; r++)
+                  if (rows_px(s, N, line, r, x) != rows_scene(x, line, r, N, bar_x, -1))
+                     detail = false;
+         }
+      }
+   }
+   sprintf(msg, "adaptive, lines of %d rows: the previous field's bar doesn't show (no combing)", (int)N);
+   CHECK(!ghost, msg);
+   sprintf(msg, "adaptive, lines of %d rows: no background shows through the moving bar", (int)N);
+   CHECK(!hole, msg);
+   sprintf(msg, "adaptive, lines of %d rows: a line's rows agree on what moves", (int)N);
+   CHECK(agree, msg);
+   sprintf(msg, "adaptive, lines of %d rows: the still background keeps every row", (int)N);
+   CHECK(detail, msg);
+
+   /* A dot appearing on a still picture: one original pixel to each side
+    * moves (is interpolated), and no more. */
+   for (n = 24; n < 30; n++)
+   {
+      rows_draw(s, N, (n & 1) != 0, -1, -1);
+      Deinterlacer_ProcessRows(&d, s, &rc, lw, (n & 1) != 0, N);
+   }
+   rows_draw(s, N, false, -1, 50);
+   Deinterlacer_ProcessRows(&d, s, &rc, lw, false, N);
+   hash_frame(s, &rc);
+   for (line = 1; line < RH; line += 2)
+      for (r = 0; r < N; r++)
+      {
+         for (x = 49 * N; x < 52 * N; x++)
+            if (rows_px(s, N, line, r, x) != rows_moving(s, N, line, r, x))
+               beside = false;
+         if (rows_px(s, N, line, r, 49 * N - 1) != rows_scene(49 * N - 1, line, r, N, -1, -1)
+               || rows_px(s, N, line, r, 52 * N) != rows_scene(52 * N, line, r, N, -1, -1))
+            beyond = false;
+      }
+   sprintf(msg, "adaptive, lines of %d rows: one original pixel beside a change moves", (int)N);
+   CHECK(beside, msg);
+   sprintf(msg, "adaptive, lines of %d rows: the pixel after that doesn't", (int)N);
+   CHECK(beyond, msg);
+
+   /* A bar in the first row of each line only, moving: a change in one
+    * row of a line moves the whole line. */
+   thin_bar = true;
+   ghost = false;
+   for (n = 30; n < 40; n++)
+   {
+      const bool    field = (n & 1) != 0;
+      const int32_t bar_x = 20 + 3 * n;
+
+      rows_draw(s, N, field, bar_x, -1);
+      Deinterlacer_ProcessRows(&d, s, &rc, lw, field, N);
+      hash_frame(s, &rc);
+      if (n < 33)
+         continue;
+      for (line = !field; line < RH; line += 2)
+         for (x = 0; x < RW0 * N; x++)
+            if ((x / N < bar_x || x / N >= bar_x + 4) && rows_px(s, N, line, 0, x) == WHITE)
+               ghost = true;
+   }
+   thin_bar = false;
+   sprintf(msg, "adaptive, lines of %d rows: a change in one row of a line moves the line (no combing)", (int)N);
+   CHECK(!ghost, msg);
+
+   /* A dot appearing in one line of the current field only: both lines
+    * next to it move (at 1x only a line between two changed ones does). */
+   for (n = 40; n < 46; n++)
+   {
+      rows_draw(s, N, (n & 1) != 0, -1, -1);
+      Deinterlacer_ProcessRows(&d, s, &rc, lw, (n & 1) != 0, N);
+   }
+   rows_draw(s, N, false, -1, -1);
+   for (r = 0; r < N; r++)
+      for (x = 60 * N; x < 61 * N; x++)
+         s->pixels[(size_t)(20 * N + r) * s->pitchinpix + x] = 0;
+   Deinterlacer_ProcessRows(&d, s, &rc, lw, false, N);
+   hash_frame(s, &rc);
+   beside = true;
+   for (r = 0; r < N; r++)
+      if (rows_px(s, N, 19, r, 60 * N) != rows_moving(s, N, 19, r, 60 * N)
+            || rows_px(s, N, 21, r, 60 * N) != rows_moving(s, N, 21, r, 60 * N)
+            || rows_px(s, N, 19, r, 60 * N) == rows_scene(60 * N, 19, r, N, -1, -1))
+         beside = false;
+   sprintf(msg, "adaptive, lines of %d rows: a change in one neighbouring line moves the line between", (int)N);
+   CHECK(beside, msg);
+
+   sprintf(msg, "adaptive, lines of %d rows: ProcessRows allocates nothing", (int)N);
+   CHECK(allocs == before, msg);
+
+   Deinterlacer_Cleanup(&d);
+   free_surface(s);
+}
+
 /* One sub-row's deinterlacer at output scale @scale: rows 704 x scale wide,
  * 576 lines (the libretro core gives it a view of every scale-th row). */
 static void test_fastmad_wide(int32_t scale)
@@ -412,7 +626,7 @@ static void test_fastmad_wide(int32_t scale)
    fill_lw(lw, w);
    Deinterlacer_Init(&d);
    Deinterlacer_SetType(&d, DEINT_FASTMAD);
-   Deinterlacer_Reserve(&d, w, MAX_H);
+   Deinterlacer_Reserve(&d, w, MAX_H, 1);
 
    for (n = 0; n < 12; n++)
    {
@@ -452,6 +666,9 @@ int main(void)
    test_moving(352, 480);
    test_moving(704 * 3, 480);
    test_widen();
+   test_rows(2);
+   test_rows(4);
+   test_rows(3);
    test_no_alloc(DEINT_ADAPTIVE, "adaptive");
    test_no_alloc(DEINT_FASTMAD, "fastmad");
    test_fastmad_wide(3);

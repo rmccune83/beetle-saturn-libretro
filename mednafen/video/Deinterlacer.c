@@ -39,6 +39,9 @@
  */
 #define SATURN_UPSCALE_SHIFT 0
 
+/* Lines of a frame, the most Deinterlacer_ProcessRows() handles. */
+#define MAX_PROCESS_LINES 576
+
 /*
  * Layout the deinterlacer assumes:
  *
@@ -742,24 +745,40 @@ static void deint_fastmad(
  *
  *  - If P is what that field had there the time before (two fields
  *    earlier), and A or B is what the current field's parity had the
- *    time before, nothing is moving there: P as it is.  Static
+ *    time before (with enlarged output, A and B), nothing is moving
+ *    there: P as it is.  Static
  *    pictures (menus, text, status displays) come out exactly as with
  *    weave: full vertical detail, and nothing alternates between
  *    fields (which is what makes bob flicker).
  *
- *  - Otherwise each byte of P is limited to the range between A's and
- *    B's.  Where P fits in with its neighbours it stays, and where
- *    something moved between the fields (combing) it is brought in line
- *    with the current field.
+ *  - Otherwise, with one row per line, each byte of P is limited to the
+ *    range between A's and B's.  Where P fits in with its neighbours it
+ *    stays, and where something moved between the fields (combing) it
+ *    is brought in line with the current field.
  *
- * The motion found is widened by a pixel to each side.  Emulated video
- * has no noise, so pixels are compared exactly.  Whether a field
- * differs from the one two before it is worked out once, when it is
- * the current field, and kept with it for when it is the previous
+ * The motion found is widened by one original pixel to each side.
+ * Emulated video has no noise, so pixels are compared exactly.  Whether
+ * a field differs from the one two before it is worked out once, when
+ * it is the current field, and kept with it for when it is the previous
  * field.  Where that is not known (the first fields after a change of
  * geometry, for instance) everything counts as moving; for the very
- * first field, the lines in between are the current field's line
- * above (below, for the top line of the second field).
+ * first field, the lines in between are the current field's line above
+ * (below, for the top line of the second field).
+ *
+ * Enlarged output (@rows above 1: each line is that many rows of the
+ * surface, and as many pixels wide per original pixel): a line's rows
+ * are deinterlaced together, so they agree on what moves (a pixel
+ * column moves when any of the line's rows changed there).  Where it
+ * moves, row r of the line is interpolated between the last row of the
+ * current field's line above and the first row of the one below,
+ * (r + 1) / (rows + 1) of the way, rather than a clamped P: lines that
+ * tall make the edges a clamp keeps from the old position show as
+ * steps.  (The VDP2 renderer spreads a VDP1 framebuffer line's rows
+ * over the two lines of a double-density pair, so a line of the
+ * current field holds only its half of them; repeating it would step
+ * once per framebuffer line.)  For the same reason a change in either
+ * neighbouring line counts (at a slanted moving edge often only one of
+ * them changed, and keeping P there leaves a notch a line tall).
  *
  * The history is the deinterlacer's own copy of the last two fields:
  * the surface's opposite-parity rows hold this mode's previous output,
@@ -768,7 +787,7 @@ static void deint_fastmad(
  *
  * C translation of the standalone Mednafen fork's
  * Deinterlacer_Adaptive (32-bit surfaces only, which is all this core
- * has).
+ * has), with the enlarged-output handling added.
  * ==================================================================== */
 
 static uint32_t ad_clamp(uint32_t p, uint32_t a, uint32_t b)
@@ -793,6 +812,19 @@ static uint32_t ad_clamp(uint32_t p, uint32_t a, uint32_t b)
    return ret;
 }
 
+/* Each byte of @a times (256 - @wb), plus @b's times @wb, over 256,
+ * rounded. */
+static uint32_t ad_lerp(uint32_t a, uint32_t b, uint32_t wb)
+{
+   uint32_t ret = 0;
+   unsigned s;
+
+   for (s = 0; s < 32; s += 8)
+      ret |= ((((a >> s) & 0xFFu) * (256u - wb) + ((b >> s) & 0xFFu) * wb
+               + 128u) >> 8) << s;
+   return ret;
+}
+
 #if MAD_HAVE_SSE2
 static INLINE uint32_t ad_load4(const uint8_t *p)
 {
@@ -811,19 +843,23 @@ static const uint32_t ad_mask_bytes[16] =
 };
 #endif
 
-static int ad_reserve(Deinterlacer *d, int32_t max_w, int32_t max_h)
+static int ad_reserve(Deinterlacer *d, int32_t max_w, int32_t max_h, int32_t rows)
 {
    const int32_t lines   = (max_h >> 1) > 0 ? (max_h >> 1) : 1;
-   const int32_t mstride = ((max_w + 2 + 15) & ~15) + 16;
+   const int32_t mstride = (max_w + 16 + 15) & ~15;
    unsigned i;
 
-   if (d->AdLineMask && d->AdCapW >= max_w && d->AdCapLines >= lines)
+   if (rows < 1)
+      rows = 1;
+   if (d->AdLineMask && d->AdCapW >= max_w && d->AdCapLines >= lines
+         && d->AdCapRows >= rows)
       return 0;
 
    ad_release(d);
    for (i = 0; i < 2; i++)
    {
-      d->AdPix[i] = (uint32_t*)malloc((size_t)lines * (size_t)max_w * sizeof(uint32_t));
+      d->AdPix[i] = (uint32_t*)malloc((size_t)lines * (size_t)rows
+            * (size_t)max_w * sizeof(uint32_t));
       d->AdW[i]   = (int32_t*)malloc((size_t)lines * sizeof(int32_t));
       d->AdChg[i] = (uint8_t*)malloc((size_t)lines * (size_t)mstride);
       if (!d->AdPix[i] || !d->AdW[i] || !d->AdChg[i])
@@ -832,7 +868,7 @@ static int ad_reserve(Deinterlacer *d, int32_t max_w, int32_t max_h)
          return -1;
       }
    }
-   d->AdLineMask = (uint8_t*)calloc((size_t)mstride, 1);
+   d->AdLineMask = (uint8_t*)calloc((size_t)mstride * 2, 1);
    if (!d->AdLineMask)
    {
       ad_release(d);
@@ -840,50 +876,82 @@ static int ad_reserve(Deinterlacer *d, int32_t max_w, int32_t max_h)
    }
    d->AdCapW      = max_w;
    d->AdCapLines  = lines;
+   d->AdCapRows   = rows;
    d->AdMStride   = mstride;
    d->AdHistCount = 0;
    return 0;
 }
 
-/* Returns false, having done nothing, when the picture is larger than
- * what was reserved. */
-static bool deint_adaptive(Deinterlacer *d, MDFN_Surface *surface,
-      const MDFN_Rect *dr, const int32_t *LineWidths, bool field)
+/* @lmw[x]: 0xFF where @lm has a marked pixel within @n of x, of @w. */
+static void ad_widen(uint8_t *lmw, const uint8_t *lm, int32_t w, int32_t n)
 {
+   int32_t x, last;
+
+   last = -n - 1;
+   for (x = 0; x < w; x++)
+   {
+      if (lm[x])
+         last = x;
+      lmw[x] = (x - last <= n) ? 0xFF : 0x00;
+   }
+   last = w + n;
+   for (x = w - 1; x >= 0; x--)
+   {
+      if (lm[x])
+         last = x;
+      if (last - x <= n)
+         lmw[x] = 0xFF;
+   }
+}
+
+/* Returns false, having done nothing, when the picture is larger than
+ * what was reserved.  @rows: surface rows per line (see above);
+ * DisplayRect and LineWidths are in lines and original pixels. */
+static bool deint_adaptive(Deinterlacer *d, MDFN_Surface *surface,
+      const MDFN_Rect *dr, const int32_t *LineWidths, bool field,
+      int32_t rows)
+{
+   const int32_t  N       = rows;
    const int32_t  fh      = dr->h >> 1;
    const int32_t  pitch   = surface->pitchinpix;
-   const int32_t  maxw    = surface->w - dr->x;
+   const int32_t  x0      = dr->x * N;
+   const int32_t  maxw    = surface->w - x0;
    const int32_t  cap_w   = d->AdCapW;
    const int32_t  mstride = d->AdMStride;
+   const size_t   lstride = (size_t)pitch * (size_t)N;    /* surface, a line */
+   const size_t   hstride = (size_t)cap_w * (size_t)N;    /* history, a line */
    uint32_t      *base;
    const int32_t *lw;
    uint32_t      *nf_pix, *pf_pix;
    int32_t       *nf_w, *pf_w;
    uint8_t       *nf_chg, *pf_chg;
-   uint8_t       *lm;
+   uint8_t       *lm, *lmw;
    bool           cmp_ok;
-   int32_t        k;
+   int32_t        k, r;
 
    /* A lent window never gets here (this mode is not lent), but its
     * rows would not be the scanout's. */
-   if (!d->AdLineMask || surface->fold || surface->y0)
+   if (!d->AdLineMask || surface->fold || surface->y0 || N < 1)
       return false;
-   if (fh <= 0 || fh > d->AdCapLines || maxw <= 0 || maxw > cap_w
-         || dr->x < 0 || dr->y < 0 || dr->y + dr->h > surface->h)
+   if (fh <= 0 || fh > d->AdCapLines || N > d->AdCapRows
+         || maxw <= 0 || maxw > cap_w
+         || dr->x < 0 || dr->y < 0 || (dr->y + dr->h) * N > surface->h)
       return false;
 
    /* History is usable only for fields laid out the same way,
     * alternating. */
    if (   dr->x != d->AdPrevX || dr->y != d->AdPrevY
        || dr->h != d->AdPrevH || surface->w != d->AdPrevSurfW
+       || N != d->AdPrevRows
        || (d->AdHistCount && d->AdParity == field))
       d->AdHistCount = 0;
    d->AdPrevX     = dr->x;
    d->AdPrevY     = dr->y;
    d->AdPrevH     = dr->h;
    d->AdPrevSurfW = surface->w;
+   d->AdPrevRows  = N;
 
-   base   = surface->pixels + (size_t)dr->y * pitch + dr->x;
+   base   = surface->pixels + (size_t)dr->y * lstride + x0;
    lw     = LineWidths + dr->y;
    pf_pix = d->AdPix[d->AdIdx];
    pf_w   = d->AdW[d->AdIdx];
@@ -891,48 +959,54 @@ static bool deint_adaptive(Deinterlacer *d, MDFN_Surface *surface,
    nf_pix = d->AdPix[d->AdIdx ^ 1];
    nf_w   = d->AdW[d->AdIdx ^ 1];
    nf_chg = d->AdChg[d->AdIdx ^ 1];
-   lm     = d->AdLineMask + 1;
+   lm     = d->AdLineMask;
+   lmw    = d->AdLineMask + mstride;
 
    /* Compare the current field with the one two before it (same
     * parity), and keep it in that one's place. */
    cmp_ok = (d->AdHistCount >= 2);
    for (k = 0; k < fh; k++)
    {
-      const int32_t   lwk = lw[(k << 1) + field];
+      const int32_t   lwk = lw[(k << 1) + field] * N;
       const int32_t   w   = lwk < 0 ? 0 : (lwk > maxw ? maxw : lwk);
-      const uint32_t *src = base + (size_t)((k << 1) + field) * pitch;
-      uint32_t       *dst = nf_pix + (size_t)k * cap_w;
-      uint8_t        *ch  = nf_chg + (size_t)k * mstride + 1;
-      int32_t         x   = 0;
+      uint8_t        *ch  = nf_chg + (size_t)k * mstride;
+      const bool      cmp = cmp_ok && nf_w[k] == w;
 
-      if (cmp_ok && nf_w[k] == w)
+      if (!cmp)
+         memset(ch, 0xFF, (size_t)w);
+      for (r = 0; r < N; r++)
       {
+         const uint32_t *src = base + (size_t)((k << 1) + field) * lstride
+                             + (size_t)r * pitch;
+         uint32_t       *dst = nf_pix + (size_t)k * hstride + (size_t)r * cap_w;
+         int32_t         x   = 0;
+
+         if (!cmp)
+         {
+            memcpy(dst, src, (size_t)w * sizeof(uint32_t));
+            continue;
+         }
 #if MAD_HAVE_SSE2
          for (; x + 4 <= w; x += 4)
          {
-            const __m128i a  = _mm_loadu_si128((const __m128i*)(src + x));
-            const __m128i b  = _mm_loadu_si128((const __m128i*)(dst + x));
-            const uint32_t mb = ad_mask_bytes[_mm_movemask_ps(
+            const __m128i  a  = _mm_loadu_si128((const __m128i*)(src + x));
+            const __m128i  b  = _mm_loadu_si128((const __m128i*)(dst + x));
+            uint32_t       mb = ad_mask_bytes[_mm_movemask_ps(
                      _mm_castsi128_ps(_mm_cmpeq_epi32(a, b))) ^ 0xF];
 
+            if (r)
+               mb |= ad_load4(ch + x);
             memcpy(ch + x, &mb, 4);
             _mm_storeu_si128((__m128i*)(dst + x), a);
          }
 #endif
          for (; x < w; x++)
          {
-            ch[x]  = (dst[x] != src[x]) ? 0xFF : 0x00;
+            const uint8_t c = (dst[x] != src[x]) ? 0xFF : 0x00;
+            ch[x]  = r ? (uint8_t)(ch[x] | c) : c;
             dst[x] = src[x];
          }
       }
-      else
-      {
-         memcpy(dst, src, (size_t)w * sizeof(uint32_t));
-         memset(ch, 0xFF, (size_t)w);
-      }
-
-      ch[-1]  = 0;
-      ch[w]   = 0;
       nf_w[k] = w;
    }
 
@@ -940,28 +1014,29 @@ static bool deint_adaptive(Deinterlacer *d, MDFN_Surface *surface,
    for (k = 0; k < fh; k++)
    {
       const int32_t m   = (k << 1) + (field ? 0 : 1);
-      /* The current field's lines above and below it. */
+      /* The current field's lines above and below it, and the one it is
+       * paired with. */
       const int32_t ka  = field ? (k > 0 ? k - 1 : 0) : k;
       const int32_t kb  = field ? k : (k + 1 < fh ? k + 1 : fh - 1);
       const int32_t wa  = nf_w[ka];
       const int32_t wb  = nf_w[kb];
-      const uint32_t *A = base + (size_t)((ka << 1) + field) * pitch;
-      const uint32_t *B = base + (size_t)((kb << 1) + field) * pitch;
-      uint32_t      *out = base + (size_t)m * pitch;
+      const uint32_t *A0 = base + (size_t)((ka << 1) + field) * lstride;
+      const uint32_t *B0 = base + (size_t)((kb << 1) + field) * lstride;
+      uint32_t      *out0 = base + (size_t)m * lstride;
 
       if (m >= dr->h)
          continue;
 
       if (d->AdHistCount >= 1 && pf_w[k] > 0)
       {
-         const uint32_t *P = pf_pix + (size_t)k * cap_w;
-         const int32_t   w = pf_w[k];
+         const uint32_t *P0 = pf_pix + (size_t)k * hstride;
+         const int32_t   w  = pf_w[k];
 
          if (w == wa && w == wb)
          {
-            const uint8_t *cp = pf_chg + (size_t)k  * mstride + 1;
-            const uint8_t *ca = nf_chg + (size_t)ka * mstride + 1;
-            const uint8_t *cb = nf_chg + (size_t)kb * mstride + 1;
+            const uint8_t *cp = pf_chg + (size_t)k  * mstride;
+            const uint8_t *ca = nf_chg + (size_t)ka * mstride;
+            const uint8_t *cb = nf_chg + (size_t)kb * mstride;
             int32_t        x  = 0;
 
 #if MAD_HAVE_SSE2
@@ -971,51 +1046,96 @@ static bool deint_adaptive(Deinterlacer *d, MDFN_Surface *surface,
                const __m128i va = _mm_loadu_si128((const __m128i*)(ca + x));
                const __m128i vb = _mm_loadu_si128((const __m128i*)(cb + x));
 
-               _mm_storeu_si128((__m128i*)(lm + x),
-                     _mm_or_si128(vp, _mm_and_si128(va, vb)));
+               _mm_storeu_si128((__m128i*)(lm + x), _mm_or_si128(vp,
+                     (N == 1) ? _mm_and_si128(va, vb) : _mm_or_si128(va, vb)));
             }
 #endif
-            for (; x < w; x++)
-               lm[x] = cp[x] | (ca[x] & cb[x]);
+            if (N == 1)
+               for (; x < w; x++)
+                  lm[x] = cp[x] | (ca[x] & cb[x]);
+            else
+               for (; x < w; x++)
+                  lm[x] = cp[x] | ca[x] | cb[x];
 
-            lm[-1] = 0;
-            lm[w]  = 0;
+            ad_widen(lmw, lm, w, N);
 
-            x = 0;
-#if MAD_HAVE_SSE2
-            for (; x + 4 <= w; x += 4)
+            for (r = 0; r < N; r++)
             {
-               const uint32_t dm = ad_load4(lm + x - 1) | ad_load4(lm + x)
-                                 | ad_load4(lm + x + 1);
-               const __m128i  p  = _mm_loadu_si128((const __m128i*)(P + x));
-               __m128i        a, b, c, mm;
-
-               if (!dm)
-               {
-                  _mm_storeu_si128((__m128i*)(out + x), p);
-                  continue;
-               }
-
-               a  = _mm_loadu_si128((const __m128i*)(A + x));
-               b  = _mm_loadu_si128((const __m128i*)(B + x));
-               c  = _mm_min_epu8(_mm_max_epu8(p, _mm_min_epu8(a, b)),
-                     _mm_max_epu8(a, b));
-               mm = _mm_cvtsi32_si128((int)dm);
-               mm = _mm_unpacklo_epi8(mm, mm);
-               mm = _mm_unpacklo_epi16(mm, mm);
-               _mm_storeu_si128((__m128i*)(out + x),
-                     _mm_or_si128(_mm_and_si128(mm, c), _mm_andnot_si128(mm, p)));
-            }
+               const uint32_t *P   = P0 + (size_t)r * cap_w;
+               /* 1x: the pixels above and below, to clamp P between.
+                * Enlarged: the rows to interpolate between, the last of
+                * the line above and the first of the one below. */
+               const uint32_t *A   = A0 + (size_t)(N == 1 ? r : N - 1) * pitch;
+               const uint32_t *B   = B0 + (size_t)(N == 1 ? r : 0) * pitch;
+               const uint32_t  wb  = (uint32_t)((256 * (r + 1) + (N + 1) / 2) / (N + 1));
+               uint32_t       *out = out0 + (size_t)r * pitch;
+#if MAD_HAVE_SSE2
+               const __m128i   vwa = _mm_set1_epi16((short)(256 - wb));
+               const __m128i   vwb = _mm_set1_epi16((short)wb);
+               const __m128i   v128 = _mm_set1_epi16(128);
+               const __m128i   zero = _mm_setzero_si128();
 #endif
-            for (; x < w; x++)
-               out[x] = (lm[x - 1] | lm[x] | lm[x + 1])
-                  ? ad_clamp(P[x], A[x], B[x]) : P[x];
+
+               x = 0;
+#if MAD_HAVE_SSE2
+               for (; x + 4 <= w; x += 4)
+               {
+                  const uint32_t dm = ad_load4(lmw + x);
+                  const __m128i  p  = _mm_loadu_si128((const __m128i*)(P + x));
+                  __m128i        c, mm;
+
+                  if (!dm)
+                  {
+                     _mm_storeu_si128((__m128i*)(out + x), p);
+                     continue;
+                  }
+
+                  {
+                     const __m128i a = _mm_loadu_si128((const __m128i*)(A + x));
+                     const __m128i b = _mm_loadu_si128((const __m128i*)(B + x));
+                     if (N == 1)
+                        c = _mm_min_epu8(_mm_max_epu8(p, _mm_min_epu8(a, b)),
+                              _mm_max_epu8(a, b));
+                     else
+                     {
+                        /* a * (256 - wb) + b * wb + 128, over 256, in
+                         * 16-bit lanes. */
+                        const __m128i lo = _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(
+                              _mm_mullo_epi16(_mm_unpacklo_epi8(a, zero), vwa),
+                              _mm_mullo_epi16(_mm_unpacklo_epi8(b, zero), vwb)), v128), 8);
+                        const __m128i hi = _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(
+                              _mm_mullo_epi16(_mm_unpackhi_epi8(a, zero), vwa),
+                              _mm_mullo_epi16(_mm_unpackhi_epi8(b, zero), vwb)), v128), 8);
+                        c = _mm_packus_epi16(lo, hi);
+                     }
+                  }
+                  mm = _mm_cvtsi32_si128((int)dm);
+                  mm = _mm_unpacklo_epi8(mm, mm);
+                  mm = _mm_unpacklo_epi16(mm, mm);
+                  _mm_storeu_si128((__m128i*)(out + x),
+                        _mm_or_si128(_mm_and_si128(mm, c), _mm_andnot_si128(mm, p)));
+               }
+#endif
+               for (; x < w; x++)
+               {
+                  if (!lmw[x])
+                     out[x] = P[x];
+                  else if (N == 1)
+                     out[x] = ad_clamp(P[x], A[x], B[x]);
+                  else
+                     out[x] = ad_lerp(A[x], B[x], wb);
+               }
+            }
          }
          else
-            memcpy(out, P, (size_t)w * sizeof(uint32_t));
+            for (r = 0; r < N; r++)
+               memcpy(out0 + (size_t)r * pitch, P0 + (size_t)r * cap_w,
+                     (size_t)w * sizeof(uint32_t));
       }
       else
-         memcpy(out, A, (size_t)wa * sizeof(uint32_t));
+         for (r = 0; r < N; r++)
+            memcpy(out0 + (size_t)r * pitch, A0 + (size_t)r * pitch,
+                  (size_t)wa * sizeof(uint32_t));
    }
 
    d->AdParity    = field;
@@ -1024,7 +1144,8 @@ static bool deint_adaptive(Deinterlacer *d, MDFN_Surface *surface,
    return true;
 }
 
-bool Deinterlacer_Reserve(Deinterlacer *d, int32_t max_w, int32_t max_h)
+bool Deinterlacer_Reserve(Deinterlacer *d, int32_t max_w, int32_t max_h,
+      int32_t rows)
 {
    if (max_w <= 0 || max_h <= 0)
    {
@@ -1040,7 +1161,7 @@ bool Deinterlacer_Reserve(Deinterlacer *d, int32_t max_w, int32_t max_h)
          return mad_reserve(d, max_w, (size_t)max_w * (size_t)max_h) == 0;
       case DEINT_ADAPTIVE:
          mad_release(d);
-         return ad_reserve(d, max_w, max_h) == 0;
+         return ad_reserve(d, max_w, max_h, rows) == 0;
       default:
          mad_release(d);
          ad_release(d);
@@ -1111,7 +1232,7 @@ void Deinterlacer_Process(Deinterlacer *d, MDFN_Surface *surface,
          break;
 
       case DEINT_ADAPTIVE:
-         if (deint_adaptive(d, surface, DisplayRect, LineWidths, field))
+         if (deint_adaptive(d, surface, DisplayRect, LineWidths, field, 1))
             break;
          /* Larger than what was reserved: the field's own lines, and
           * the history starts again after it. */
@@ -1128,4 +1249,51 @@ void Deinterlacer_Process(Deinterlacer *d, MDFN_Surface *surface,
    d->StateValid  = (d->DeintType == DEINT_WEAVE);
    d->PrevDRect_h = prev_h;
    d->PrevDRect_x = prev_x;
+}
+
+void Deinterlacer_ProcessRows(Deinterlacer *d, MDFN_Surface *surface,
+      MDFN_Rect *DisplayRect, int32_t *LineWidths, const bool field,
+      int32_t rows)
+{
+   int32_t r;
+
+   if (rows <= 1 || d->DeintType != DEINT_ADAPTIVE)
+   {
+      Deinterlacer_Process(d, surface, DisplayRect, LineWidths, field);
+      return;
+   }
+
+   {
+      const int32_t first = (int32_t)field + DisplayRect->y;
+      if (first < DisplayRect->y + DisplayRect->h)
+         LineWidths[0] = LineWidths[first];
+   }
+
+   if (deint_adaptive(d, surface, DisplayRect, LineWidths, field, rows))
+      return;
+
+   /* Larger than what was reserved: the field's own lines, row by row
+    * (each row of the lines through a view with @rows times the pitch,
+    * and widths @rows times as large), and the history starts again. */
+   d->AdHistCount = 0;
+   if (DisplayRect->y + DisplayRect->h > MAX_PROCESS_LINES)
+      return;
+   {
+      int32_t   lw[MAX_PROCESS_LINES];
+      MDFN_Rect rect = *DisplayRect;
+      int32_t   k;
+
+      for (k = DisplayRect->y; k < DisplayRect->y + DisplayRect->h; k++)
+         lw[k] = LineWidths[k] * rows;
+      rect.x = DisplayRect->x * rows;
+      for (r = 0; r < rows; r++)
+      {
+         MDFN_Surface view = *surface;
+
+         view.pixels     = surface->pixels + (size_t)r * surface->pitchinpix;
+         view.pitchinpix = surface->pitchinpix * rows;
+         view.h          = surface->h / rows;
+         deint_bob_offset(&view, &rect, lw, field, 0);
+      }
+   }
 }

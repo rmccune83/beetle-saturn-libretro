@@ -217,24 +217,26 @@ static void deint_set_type(unsigned dt)
 }
 
 /* History for the deinterlacers in use, sized for the largest picture at
- * this output scale (a sub-row's view is the surface's width; @release
- * frees it all).  Called at load, once out_scale is known, and after the
- * options change: never per frame, since Deinterlacer_Process allocates
- * nothing. */
+ * this output scale (a sub-row's view, and Adaptive's lines of out_scale
+ * rows, are the surface's width; @release frees it all).  Called at load,
+ * once out_scale is known, and after the options change: never per frame,
+ * since Deinterlacer_Process allocates nothing. */
 static void deint_reserve(bool release)
 {
    const int32_t w = release ? 0
       : (int32_t)(MEDNAFEN_CORE_GEOMETRY_MAX_W * out_scale);
    const int32_t h = MEDNAFEN_CORE_GEOMETRY_MAX_H;
+   /* Adaptive takes a line's rows together, in deint alone. */
+   const bool    rows = Deinterlacer_GetType(&deint) == DEINT_ADAPTIVE;
    bool          ok;
 
-   ok = Deinterlacer_Reserve(&deint, w, h);
+   ok = Deinterlacer_Reserve(&deint, w, h, rows ? (int32_t)out_scale : 1);
 #ifdef HAVE_VDP1_HWR
    {
       unsigned i;
       for (i = 0; i < sizeof(deint_sub) / sizeof(deint_sub[0]); i++)
          ok = Deinterlacer_Reserve(&deint_sub[i],
-               (i + 1 < out_scale) ? w : 0, h) && ok;
+               (!rows && i + 1 < out_scale) ? w : 0, h, 1) && ok;
    }
 #endif
    if (!ok)
@@ -257,6 +259,13 @@ static void deint_clear_state(void)
 static void deint_process(EmulateSpecStruct *spec)
 {
 #ifdef HAVE_VDP1_HWR
+   /* Adaptive deinterlaces a line's rows together. */
+   if (out_scale > 1 && Deinterlacer_GetType(&deint) == DEINT_ADAPTIVE)
+   {
+      Deinterlacer_ProcessRows(&deint, spec->surface, &spec->DisplayRect,
+            spec->LineWidths, spec->InterlaceField, (int32_t)out_scale);
+      return;
+   }
    if (out_scale > 1)
    {
       /* Each line is out_scale rows.  Each sub-row r is deinterlaced on its
@@ -801,9 +810,12 @@ static void check_variables(bool startup)
    {
       const bool off = (strcmp(var.value, "off") == 0);
       const bool progressive = (strcmp(var.value, "progressive") == 0);
+      /* Fields shown with each line twice its height */
+      const bool bob = (strcmp(var.value, "bob") == 0)
+            || (strcmp(var.value, "bob_offset") == 0);
 
       VDP2_SetDeinterlaceMode(progressive ? VDP2_DEINT_PROGRESSIVE :
-            (off ? VDP2_DEINT_OFF : VDP2_DEINT_NORMAL));
+            (off ? VDP2_DEINT_OFF : (bob ? VDP2_DEINT_BOB : VDP2_DEINT_NORMAL)));
 
 #ifdef NEED_DEINTERLACER
       /* The 'deint' instance is itself #ifdef NEED_DEINTERLACER (declared

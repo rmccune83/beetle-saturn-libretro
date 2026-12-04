@@ -1100,7 +1100,7 @@ void VDP2_Reset(bool powering_up)
 
 void VDP2_SetDeinterlaceMode(unsigned mode)
 {
- if(mode > VDP2_DEINT_PROGRESSIVE)
+ if(mode > VDP2_DEINT_BOB)
   mode = VDP2_DEINT_NORMAL;
 
  DeinterlaceMode = mode;

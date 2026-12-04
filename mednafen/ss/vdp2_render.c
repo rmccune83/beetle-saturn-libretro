@@ -4479,9 +4479,19 @@ static void WideMeshFlush(uint32_t* const wt, const unsigned n, const unsigned q
  * was mixed into, w pixels; mixed1x is that mix).  Call right after the 1x
  * mix, with the line buffers as it left them.  Returns false, having drawn
  * nothing, if there are no enlarged rows to draw from.
+ *
+ * Which enlarged row each output row takes: in a double-density interlaced
+ * frame, a VDP1 framebuffer line is shown in both lines of a pair (output
+ * lines 2y and 2y + 1), so its OutScale rows span the two.  Unless the
+ * frontend shows each field line at twice its height (VDP2_DEINT_BOB, where
+ * the field's line stands for the pair), output line L's row r is the
+ * framebuffer line's row ((L & 1) * OutScale + r) / 2: the top half of its
+ * rows in the even line, the bottom half in the odd one.  Otherwise row r.
+ * With 'pair' (deinterlacing off, which shows this line in both lines of
+ * the pair), the other line of the pair is drawn as well, from its half.
  */
 static bool DrawLineWide(const uint16_t out_line, const uint16_t vdp2_line, const unsigned w, const unsigned xoffs, const uint32_t* const mixed1x,
-                         const MixItFn mix, const uint32_t back_rgb24, const uint64_t* blursrc)
+                         const MixItFn mix, const uint32_t back_rgb24, const uint64_t* blursrc, const bool pair)
 {
  const unsigned os = OutScale;
  const unsigned hr = (HRes & 0x2) >> 1;
@@ -4493,7 +4503,10 @@ static bool DrawLineWide(const uint16_t out_line, const uint16_t vdp2_line, cons
  size_t mask_offs = 0;
  const uint16_t* wrows;
  const uint32_t* prev_wt = NULL;
- unsigned r, i, n;
+ const uint16_t* prev_src = NULL;
+ const bool spread = espec->InterlaceOn && (InterlaceMode == IM_DOUBLE) && (ConsumerDeinterlaceMode != VDP2_DEINT_BOB);
+ const int32_t rect_end = espec->DisplayRect.y + espec->DisplayRect.h;
+ unsigned r, i, n, t, nl;
 
  if((size_t)(xoffs + w) * os > (size_t)espec->surface->w || ww > LB_W)
   return false;
@@ -4518,12 +4531,20 @@ static bool DrawLineWide(const uint16_t out_line, const uint16_t vdp2_line, cons
    WideMB.key[i] = 0;
  }
 
- for(r = 0; r < os; r++)
+ nl = (pair && spread && (int32_t)(out_line ^ 1) >= espec->DisplayRect.y && (int32_t)(out_line ^ 1) < rect_end) ? 2 : 1;
+
+ for(t = 0; t < nl * os; t++)
  {
-  uint32_t* const row = MDFN_Surface_Line(espec->surface, (int32_t)(out_line * os + r), SpillRow);
-  const uint16_t* const src = wrows + r * wpitch;
+  const unsigned line = t < os ? out_line : (out_line ^ 1u);
+  const unsigned sub = spread ? (((line & 1) * os + (t % os)) >> 1) : (t % os);
+  uint32_t* const row = MDFN_Surface_Line(espec->surface, (int32_t)(line * os + t % os), SpillRow);
+  const uint16_t* const src = wrows + sub * wpitch;
   uint32_t* wt;
   unsigned k, m, d;
+
+  r = t % os;
+  if(r == 0)
+   prev_wt = NULL;
 
   if(row == SpillRow)	/* Not held by a lent window. */
   {
@@ -4534,14 +4555,15 @@ static bool DrawLineWide(const uint16_t out_line, const uint16_t vdp2_line, cons
   wt = row + (size_t)xoffs * os;
 
   /* Same sprite data as the row above gives the same pixels. */
-  if(prev_wt && !WideBrute && !memcmp(src, src - wpitch, sw * sizeof(uint16_t)) &&
-     (!mask_offs || !memcmp(src + mask_offs, src + mask_offs - wpitch, ((sw + 15) / 16) * sizeof(uint16_t))))
+  if(prev_wt && !WideBrute && (src == prev_src || (!memcmp(src, prev_src, sw * sizeof(uint16_t)) &&
+     (!mask_offs || !memcmp(src + mask_offs, prev_src + mask_offs, ((sw + 15) / 16) * sizeof(uint16_t))))))
   {
    memcpy(wt, prev_wt, ww * sizeof(uint32_t));
    prev_wt = wt;
    continue;
   }
   prev_wt = wt;
+  prev_src = src;
 
   WideComp.dup_count = 0;
   if(MDFN_UNLIKELY(WideBrute))
@@ -4715,8 +4737,9 @@ static void EnlargeLine(const uint16_t out_line, const int32_t lw, const int32_t
 }
 
 /* Deinterlace "off" at scale above 1: the line's rows copied to the rows of
- * the opposite field's line, as DrawLine() does at 1x. */
-static void MirrorLineScaled(const uint16_t out_line)
+ * the opposite field's line, as DrawLine() does at 1x, except original x
+ * positions [skip0, skip1), which DrawLineWide() has drawn there. */
+static void MirrorLineScaled(const uint16_t out_line, const int32_t skip0, const int32_t skip1)
 {
  const unsigned os = OutScale;
  const int32_t mirror_line = (int32_t)out_line ^ 1;
@@ -4737,7 +4760,22 @@ static void MirrorLineScaled(const uint16_t out_line)
    const uint32_t* const src_row = MDFN_Surface_Line(espec->surface, (int32_t)(out_line * os + r), SpillRow);
    uint32_t* const dst_row = MDFN_Surface_Line(espec->surface, (int32_t)(mirror_line * os + r), SpillRow);
 
-   if(copy_pix > 0 && src_row != SpillRow && dst_row != SpillRow)
+   if(copy_pix <= 0 || src_row == SpillRow || dst_row == SpillRow)
+    continue;
+   if(skip0 < skip1)
+   {
+    /* Before and after the drawn span. */
+    const int32_t s0 = skip0 * (int32_t)os, s1 = skip1 * (int32_t)os, end = col_off + copy_pix;
+
+    if(s0 > col_off)
+     memcpy(dst_row + col_off, src_row + col_off, (size_t)((s0 < end ? s0 : end) - col_off) * sizeof(uint32_t));
+    if(s1 < end)
+    {
+     const int32_t from = s1 > col_off ? s1 : col_off;
+     memcpy(dst_row + from, src_row + from, (size_t)(end - from) * sizeof(uint32_t));
+    }
+   }
+   else
     memcpy(dst_row + col_off, src_row + col_off, (size_t)copy_pix * sizeof(uint32_t));
   }
   espec->LineWidths[mirror_line] = espec->LineWidths[out_line];
@@ -5624,7 +5662,8 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
       !((ConsumerDeinterlaceMode == VDP2_DEINT_PROGRESSIVE) && espec->InterlaceOn && (InterlaceMode == IM_DOUBLE) && field && LIB[vdp2_line].vdp1_alt_valid))
    {
     wide_x0 = (int32_t)(target - ScaleTmp) + tvxo;
-    wide_done = DrawLineWide(out_line, vdp2_line, w, (unsigned)wide_x0, target + tvxo, MixIt[rbgdualen][special][CCRTMD][CCMD], back_rgb24, blursrc);
+    wide_done = DrawLineWide(out_line, vdp2_line, w, (unsigned)wide_x0, target + tvxo, MixIt[rbgdualen][special][CCRTMD][CCMD], back_rgb24, blursrc,
+                             (ConsumerDeinterlaceMode == VDP2_DEINT_OFF) && espec->InterlaceOn);
    }
 #endif
    // RGB-to-output byte-swap now folded into MixIt's terminal store
@@ -5673,7 +5712,9 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
   EnlargeLine(out_line, espec->LineWidths[out_line], wide_done ? wide_x0 : 0, wide_done ? wide_x0 + (int32_t)w : 0);
 
   if(MDFN_UNLIKELY(ConsumerDeinterlaceMode == VDP2_DEINT_OFF) && espec->InterlaceOn)
-   MirrorLineScaled(out_line);
+   /* DrawLineWide() drew the mirror line's span too in a double-density frame. */
+   MirrorLineScaled(out_line, (wide_done && InterlaceMode == IM_DOUBLE) ? wide_x0 : 0,
+                    (wide_done && InterlaceMode == IM_DOUBLE) ? wide_x0 + (int32_t)w : 0);
   return;
  }
 #endif
@@ -6338,7 +6379,7 @@ void VDP2REND_Reset(bool powering_up)
 
 void VDP2REND_SetDeinterlaceMode(unsigned mode)
 {
- if(mode > VDP2_DEINT_PROGRESSIVE)
+ if(mode > VDP2_DEINT_BOB)
   mode = VDP2_DEINT_NORMAL;
 
  ProducerDeinterlaceMode = mode;

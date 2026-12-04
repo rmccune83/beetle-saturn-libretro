@@ -35,6 +35,21 @@
 #     scales 2, 3 and 4 (each scale has its own comparison code).
 #  7. With the frontend lending its buffer every frame (RUNNER_LEND=1), the
 #     loans are kept to, and the frames pushed are the same.
+#
+# With an interlaced game (optional; the generated disc isn't interlaced):
+#   VDP1_HWR_INTERLACED_GAME=path.cue, VDP1_HWR_INTERLACED_FRAME (a frame
+#   of double-density interlace with polygons on screen) and
+#   VDP1_HWR_INTERLACED_PRESS (RUNNER_PRESS to get there).  The defaults
+#   suit Zen Nihon Pro Wrestling featuring Virtua (Japan): mid-match.
+#  8. A VDP1 framebuffer line is shown in both lines of a double-density
+#     pair, so its enlarged rows are spread over the two: at 4x with the
+#     progressive deinterlacer each line's rows come in identical pairs
+#     (the framebuffer line's rows 0, 0, 1, 1 in the even line, 2, 2, 3, 3
+#     in the odd one), and at 2x both rows of a line are the same; with
+#     bob, which shows a field's line at twice its height, a line keeps
+#     all its rows.  Every pixel mixed gives identical frames at 4x with
+#     deinterlacing off (which draws both lines of the pair) and with
+#     progressive.
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -165,6 +180,59 @@ if [ "$(cat "$WORK/s2lend.status")" != 0 ] || [ -z "$lent" ] || [ "$lent" -eq 0 
    echo "FAIL 7: 2x lent: exit $(cat "$WORK/s2lend.status"), ${lent:-no} frames zero-copy, $bad frames different"; grep '^frame [0-9]*:' "$WORK/s2lend.err" | head -3; fail=1
 else
    echo "ok 7: 2x lent: $lent frames pushed zero-copy, the same as unlent"
+fi
+
+if [ -n "${VDP1_HWR_INTERLACED_GAME:-}" ]; then
+   IFRAME=${VDP1_HWR_INTERLACED_FRAME:-10500}
+   IPRESS=${VDP1_HWR_INTERLACED_PRESS:-3600:3,3900:3,4300:3,4800:3,6000:0,9100:3,9400:3,9700:0}
+   irun() # name, deinterlacer, scale, then env
+   {
+      name=$1; di=$2; sc=$3; shift 3
+      env RUNNER_SYSDIR="$SYSDIR" ${PRELOAD:+LD_PRELOAD="$PRELOAD"} RUNNER_PRESS="$IPRESS" "$@" \
+         "$WORK/runner$EXE" "$CORE" "$VDP1_HWR_INTERLACED_GAME" "$IFRAME" beetle_saturn_vdp1_renderer=opengl \
+         beetle_saturn_vdp1_scale="$sc" beetle_saturn_deinterlacer="$di" > "$WORK/$name.out" 2> "$WORK/$name.err" || true
+      grep -E '^frame +[0-9]+ [0-9]+x[0-9]+ ([0-9a-f]{16}|dupe)$' "$WORK/$name.out" > "$WORK/$name.h" || true
+   }
+   irun i4p progressive 4x RUNNER_DUMP="$WORK/i4p.ppm"
+   irun i2p progressive 2x RUNNER_DUMP="$WORK/i2p.ppm"
+   irun i4b bob 4x RUNNER_DUMP="$WORK/i4b.ppm"
+   # Rows of each line of a PPM frame (rows per line N): how many lines have
+   # rows that aren't in identical pairs, how many have rows that differ.
+   rows() # file, N
+   {
+      python3 - "$1" "$2" <<'PYEOF'
+import sys
+d = open(sys.argv[1], 'rb').read(); n = int(sys.argv[2])
+f = d.split(b'\n', 3); w, h = map(int, f[1].split()); px = f[3]
+row = lambda y: px[y * w * 3:(y + 1) * w * 3]
+unpaired = differ = 0
+for l in range(h // n):
+    r = [row(l * n + i) for i in range(n)]
+    unpaired += any(r[i] != r[i + 1] for i in range(0, n - 1, 2))
+    differ += any(r[i] != r[0] for i in range(n))
+print(w, h, unpaired, differ)
+PYEOF
+   }
+   set -- $(rows "$WORK/i4p.ppm" 4 2>/dev/null || echo 0 0 x x); p4="$*"
+   set -- $(rows "$WORK/i2p.ppm" 2 2>/dev/null || echo 0 0 x x); p2="$*"
+   set -- $(rows "$WORK/i4b.ppm" 4 2>/dev/null || echo 0 0 x x); b4="$*"
+   # At 4x a progressive frame is 2816 x 1920 for 704 x 480.
+   if [ "$(echo "$p4" | cut -d' ' -f3)" != 0 ] || [ "$(echo "$p4" | cut -d' ' -f4)" = 0 ] \
+      || [ "$(echo "$p2" | cut -d' ' -f4)" != 0 ] || [ "$(echo "$b4" | cut -d' ' -f3)" = 0 ] \
+      || [ "$(echo "$p4" | cut -d' ' -f2)" -lt 1600 ]; then
+      echo "FAIL 8: rows of a pair: 4x progressive (w h unpaired differing) $p4; 2x progressive $p2; 4x bob $b4"; fail=1
+   else
+      echo "ok 8: 4x progressive $(echo "$p4" | cut -d' ' -f1-2): every line's rows in identical pairs ($(echo "$p4" | cut -d' ' -f4) lines with detail); 2x: rows of a line the same; 4x bob: $(echo "$b4" | cut -d' ' -f3) lines with all their rows"
+   fi
+   for di in off progressive; do
+      irun "i4$di" "$di" 4x RUNNER_FRAME_HASH=1
+      irun "i4${di}b" "$di" 4x RUNNER_FRAME_HASH=1 MDFN_SS_VDP2_WIDE_BRUTE=1
+      if [ ! -s "$WORK/i4$di.h" ] || ! cmp -s "$WORK/i4$di.h" "$WORK/i4${di}b.h"; then
+         echo "FAIL 8: 4x $di in the interlaced game: every pixel mixed gives different frames"; fail=1
+      else
+         echo "ok 8: 4x $di in the interlaced game: every pixel mixed gives identical frames ($(wc -l < "$WORK/i4$di.h") frames)"
+      fi
+   done
 fi
 
 exit $fail

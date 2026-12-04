@@ -116,15 +116,18 @@ typedef struct
     * Deinterlacer_Cleanup).  Two banks, each one field: AdIdx is the
     * previous field, AdIdx ^ 1 the one before it, which the current
     * field replaces.  See deint_adaptive() in Deinterlacer.c. */
-   uint32_t *AdPix[2];      /* AdCapLines lines of AdCapW pixels */
+   uint32_t *AdPix[2];      /* AdCapLines lines of AdCapRows rows of
+                             * AdCapW pixels */
    int32_t  *AdW[2];        /* width of each line */
    uint8_t  *AdChg[2];      /* AdCapLines lines of AdMStride bytes:
                              * 0xFF where the pixel differs from the
-                             * field two before, or that is unknown;
-                             * the first pixel at 1 */
-   uint8_t  *AdLineMask;    /* AdMStride bytes, the first pixel at 1 */
+                             * field two before in any of the line's
+                             * rows, or that is unknown */
+   uint8_t  *AdLineMask;    /* 2 x AdMStride bytes: the motion found in
+                             * a line, and that widened */
    int32_t   AdCapW;
    int32_t   AdCapLines;
+   int32_t   AdCapRows;     /* surface rows per line */
    int32_t   AdMStride;
    int32_t   AdIdx;
    unsigned  AdHistCount;   /* fields of usable history, up to 2 */
@@ -133,6 +136,7 @@ typedef struct
    int32_t   AdPrevY;
    int32_t   AdPrevH;
    int32_t   AdPrevSurfW;
+   int32_t   AdPrevRows;
 } Deinterlacer;
 
 void     Deinterlacer_Init(Deinterlacer *d);
@@ -142,16 +146,28 @@ void     Deinterlacer_SetType(Deinterlacer *d, unsigned t);
 unsigned Deinterlacer_GetType(const Deinterlacer *d);
 
 /* Sizes the current type's history for surfaces up to @max_w pixels
- * wide and interlaced pictures up to @max_h lines tall, and frees what
- * another type kept; @max_w 0 frees everything.  Call it at load and
- * after a type change, never per frame: Process allocates nothing,
- * and a picture larger than what was reserved (or a failed
- * allocation, reported by a false return) is deinterlaced as by
- * WEAVE (FASTMAD) or BOB_OFFSET (ADAPTIVE). */
-bool     Deinterlacer_Reserve(Deinterlacer *d, int32_t max_w, int32_t max_h);
+ * wide and interlaced pictures up to @max_h lines tall, each line
+ * @rows surface rows (ADAPTIVE through Deinterlacer_ProcessRows; 1
+ * otherwise), and frees what another type kept; @max_w 0 frees
+ * everything.  Call it at load and after a type change, never per
+ * frame: Process allocates nothing, and a picture larger than what was
+ * reserved (or a failed allocation, reported by a false return) is
+ * deinterlaced as by WEAVE (FASTMAD) or BOB_OFFSET (ADAPTIVE). */
+bool     Deinterlacer_Reserve(Deinterlacer *d, int32_t max_w, int32_t max_h,
+            int32_t rows);
 
 void     Deinterlacer_Process(Deinterlacer *d, MDFN_Surface *surface,
             MDFN_Rect *DisplayRect, int32_t *LineWidths, const bool field);
+
+/* Enlarged output: each scanout line is @rows rows of @surface, @rows
+ * times as wide; DisplayRect and LineWidths stay in lines and original
+ * pixels (LineWidths[0] is set as by Process).  ADAPTIVE deinterlaces a
+ * line's rows together (see Deinterlacer.c); any other type, and
+ * @rows 1, is passed to Deinterlacer_Process unchanged, which only
+ * suits @rows 1. */
+void     Deinterlacer_ProcessRows(Deinterlacer *d, MDFN_Surface *surface,
+            MDFN_Rect *DisplayRect, int32_t *LineWidths, const bool field,
+            int32_t rows);
 
 void     Deinterlacer_ClearState(Deinterlacer *d);
 

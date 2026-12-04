@@ -41,7 +41,9 @@
 **   RUNNER_WAV=file.wav     write the core's audio to a 16-bit stereo WAV
 **                           at the rate the core reports.
 **   RUNNER_PRESS=N:B        hold joypad button B (RETRO_DEVICE_ID_JOYPAD_*
-**                           number) on port 0 for frames N..N+9.
+**                           number) on port 0 for frames N..N+9.  A
+**                           comma-separated list (N:B,N:B:L,...) holds
+**                           each in turn; L frames instead of 10.
 **   RUNNER_VERBOSE=1        pass the core's info-level log through.
 **   RUNNER_REALTIME=1       Windows: leave the core's time() alone.  By
 **                           default its imports of time() are pinned to
@@ -312,13 +314,27 @@ static void wav_header(FILE* f, unsigned rate, unsigned long frames)
 }
 static void audio_cb(int16_t l, int16_t r) { (void)l;(void)r; }
 static void input_poll_cb(void) {}
-static long press_frame = -1; static unsigned press_id;
+#define MAX_PRESSES 256
+static long press_frame[MAX_PRESSES], press_len[MAX_PRESSES]; static unsigned press_id[MAX_PRESSES], press_count;
 static int16_t input_state_cb(unsigned port, unsigned dev, unsigned idx, unsigned id)
 {
+ unsigned i, mask = 0;
  (void)dev;(void)idx;
- if(port || press_frame < 0 || (long)frames_run < press_frame || (long)frames_run >= press_frame + 10) return 0;
- if(id == RETRO_DEVICE_ID_JOYPAD_MASK) return (int16_t)(1 << press_id);
- return id == press_id;
+ if(port) return 0;
+ for(i = 0; i < press_count; i++)
+  if((long)frames_run >= press_frame[i] && (long)frames_run < press_frame[i] + press_len[i]) mask |= 1u << press_id[i];
+ if(id == RETRO_DEVICE_ID_JOYPAD_MASK) return (int16_t)mask;
+ return id < 16 && ((mask >> id) & 1);
+}
+static void parse_presses(const char* s)
+{
+ while(s && *s && press_count < MAX_PRESSES)
+ {
+  char* e; long f = strtol(s, &e, 10); unsigned b = 3; long l = 10;
+  if(*e == ':') { b = (unsigned)strtoul(e + 1, &e, 10); if(*e == ':') l = strtol(e + 1, &e, 10); }
+  press_frame[press_count] = f; press_id[press_count] = b & 15; press_len[press_count] = l; press_count++;
+  s = strchr(e, ','); if(s) s++;
+ }
 }
 
 #define SYM(name) name##_t p_##name = (name##_t)dlsym(h, #name); if(!p_##name) { fprintf(stderr, "missing %s\n", #name); return 1; }
@@ -381,7 +397,7 @@ int main(int argc, char** argv)
  frame_hash = getenv("RUNNER_FRAME_HASH") != NULL;
  lend_every = getenv("RUNNER_LEND") ? atoi(getenv("RUNNER_LEND")) : 0;
  lend_pad   = getenv("RUNNER_LEND_PAD") ? atoi(getenv("RUNNER_LEND_PAD")) : 0;
- if(getenv("RUNNER_PRESS")) { press_frame = atol(getenv("RUNNER_PRESS")); press_id = (unsigned)atoi(strchr(getenv("RUNNER_PRESS"), ':') ? strchr(getenv("RUNNER_PRESS"), ':') + 1 : "3"); }
+ parse_presses(getenv("RUNNER_PRESS"));
  if(getenv("RUNNER_SET_AT"))
  {
   char* spec = strdup(getenv("RUNNER_SET_AT")); char* colon = strchr(spec, ':'); char* eq = colon ? strchr(colon, '=') : NULL;
