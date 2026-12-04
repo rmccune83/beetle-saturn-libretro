@@ -3,7 +3,8 @@
 #
 #   sh tools/vdp1_hwr_test.sh [FRAMES]
 #
-# Needs a core built with HAVE_VDP1_HWR=1 in the repository root, an
+# Needs the core built with make HAVE_VDP1_HWR=1 (mednafen_saturn_hw; or
+# set VDP1_HWR_CORE to its path) in the repository root, an
 # OpenGL 3.3 GPU, and the Saturn BIOS (sega_101.bin, mpr-17933.bin) in
 # $VDP1_HWR_SYSDIR.  Runs on Linux, and on Windows from an MSYS2 shell.
 #
@@ -30,10 +31,11 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
 case "$(uname -s)" in
-   MINGW*|MSYS*|CYGWIN*) CORE="$ROOT/mednafen_saturn_libretro.dll"; EXE=.exe; PRELOAD= ;;
-   *)                    CORE="$ROOT/mednafen_saturn_libretro.so";  EXE=;     PRELOAD=yes ;;
+   MINGW*|MSYS*|CYGWIN*) CORE="$ROOT/mednafen_saturn_hw_libretro.dll"; EXE=.exe; PRELOAD= ;;
+   *)                    CORE="$ROOT/mednafen_saturn_hw_libretro.so";  EXE=;     PRELOAD=yes ;;
 esac
-[ -f "$CORE" ] || { echo "no core at $CORE; build it first" >&2; exit 1; }
+CORE=${VDP1_HWR_CORE:-$CORE}
+[ -f "$CORE" ] || { echo "no core at $CORE; build it with make HAVE_VDP1_HWR=1" >&2; exit 1; }
 
 CC=${CC:-cc}
 "$CC" -O2 -I"$ROOT/libretro-common/include" "$ROOT/tools/headless_runner.c" -o "$WORK/runner$EXE" -ldl 2>/dev/null \

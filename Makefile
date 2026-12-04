@@ -53,12 +53,16 @@ NEED_TREMOR = 1
 NEED_BPP = 32
 NEED_DEINTERLACER = 1
 NEED_THREADING = 1
-# HAVE_VDP1_HWR (VDP1 GPU renderer): on by default for Linux and MinGW
-# Windows below, off everywhere else; override with HAVE_VDP1_HWR=0/1.
+# HAVE_VDP1_HWR=1: the VDP1 GPU renderer (Linux and Windows), built as a
+# core of its own, "Beetle Saturn HW", which installs beside the plain one.
+HAVE_VDP1_HWR ?= 0
 CORE_DEFINE :=
 TARGET_NAME := mednafen_saturn
 
 ifeq ($(HAVE_OPENGL),1)
+   TARGET_NAME := mednafen_saturn_hw
+endif
+ifeq ($(HAVE_VDP1_HWR),1)
    TARGET_NAME := mednafen_saturn_hw
 endif
 
@@ -86,9 +90,8 @@ ifneq (,$(findstring unix,$(platform)))
    endif
    LDFLAGS += $(PTHREAD_FLAGS)
    FLAGS += $(PTHREAD_FLAGS)
-   ifneq ($(findstring Linux,$(shell uname -s)),)
-      HAVE_VDP1_HWR ?= 1
-      ifeq ($(HAVE_VDP1_HWR),1)
+   ifeq ($(HAVE_VDP1_HWR),1)
+      ifneq ($(findstring Linux,$(shell uname -s)),)
          # dlopen() of libEGL; part of libc from glibc 2.34 on.
          LDFLAGS += -ldl
       endif
@@ -402,11 +405,8 @@ else
       GL_LIB := -lopengl32
    endif
    HAVE_CDROM = 1
-   HAVE_VDP1_HWR ?= 1
    LTO = 0
 endif
-
-HAVE_VDP1_HWR ?= 0
 
 include Makefile.common
 

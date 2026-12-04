@@ -1,0 +1,49 @@
+# Software Information
+display_name = "Sega - Saturn (Beetle Saturn HW)"
+authors = "Mednafen Team"
+supported_extensions = "ccd|chd|cue|toc|m3u"
+corename = "Beetle Saturn HW"
+manufacturer = "Sega"
+categories = "Emulator"
+systemname = "Saturn"
+systemid = "sega_saturn"
+database = "Sega - Saturn"
+license = "GPLv2"
+permissions = ""
+display_version = "v1.32.1"
+supports_no_game = "false"
+
+# Hardware Information
+# The GPU renderer uses an OpenGL context of its own; frames reach the
+# frontend as software frames, so any video driver works.
+hw_render = "false"
+required_hw_api = ""
+
+# Libretro Features
+needs_fullpath = "true"
+disk_control = "true"
+savestate = "true"
+savestate_features = "deterministic"
+cheats = "true"
+input_descriptors = "true"
+memory_descriptors = "true"
+libretro_saves = "true"
+core_options = "true"
+load_subsystem = "false"
+
+firmware_count = 4
+firmware0_desc = "sega_101.bin (Saturn JP BIOS)"
+firmware0_path = "sega_101.bin"
+firmware0_opt = "false"
+firmware1_desc = "mpr-17933.bin (Saturn US/EU BIOS)"
+firmware1_path = "mpr-17933.bin"
+firmware1_opt = "false"
+firmware2_desc = "mpr-18811-mx.ic1 (The King of Fighters '95 ROM Cartridge)"
+firmware2_path = "mpr-18811-mx.ic1"
+firmware2_opt = "true"
+firmware3_desc = "mpr-19367-mx.ic1 (Ultraman: Hikari no Kyojin Densetsu ROM Cartridge)"
+firmware3_path = "mpr-19367-mx.ic1"
+firmware3_opt = "true"
+notes = "(!) sega_101.bin (md5): 85ec9ca47d8f6807718151cbcca8b964|(!) mpr-17933.bin (md5): 3240872c70984b6cbfda1586cab68dbe|(!) mpr-18811-mx.ic1 (md5): 255113ba943c92a54facd25a10fd780c|(!) mpr-19367-mx.ic1 (md5): 1cd19988d1d72a3e7caa0b73234c96b4"
+
+description = "Beetle Saturn with an optional GPU renderer for the VDP1 (OpenGL 3.3, Linux and Windows). The software renderer stays authoritative for everything the emulated system sees; the GPU renderer draws the same sprites and polygons by the VDP1's own rules, for higher internal resolutions. Experimental."

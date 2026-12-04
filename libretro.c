@@ -55,7 +55,14 @@
 #include "input.h"
 #include "disc.h"
 
+/* The GPU renderer build is a core of its own (mednafen_saturn_hw), with
+ * its own name, so frontends list it beside the plain one and keep its
+ * core options apart. */
+#ifdef HAVE_VDP1_HWR
+#define MEDNAFEN_CORE_NAME                   "Beetle Saturn HW"
+#else
 #define MEDNAFEN_CORE_NAME                   "Beetle Saturn"
+#endif
 #define MEDNAFEN_CORE_VERSION                "v1.32.1"
 #define MEDNAFEN_CORE_VERSION_NUMERIC        0x00103201
 #define MEDNAFEN_CORE_EXTENSIONS             "cue|ccd|chd|toc|m3u|zip"
@@ -347,6 +354,7 @@ static void check_variables(bool startup)
             cdimagecache = true;
       }
 
+#ifdef HAVE_VDP1_HWR
       /* The VDP1 GPU renderer is brought up with the game, and sets the
        * size of the output; read at startup only. */
       var.key = "beetle_saturn_vdp1_renderer";
@@ -355,6 +363,7 @@ static void check_variables(bool startup)
       if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value
             && !strcmp(var.value, "opengl"))
          setting_vdp1_renderer = VDP1_RENDERER_OPENGL;
+#endif
 
       /* The DSP JIT switches are startup-only.  Every decoded SCU
        * ProgRAM[] / NextInstr entry encodes which dispatch scheme it
