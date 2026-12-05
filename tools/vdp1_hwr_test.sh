@@ -35,6 +35,15 @@
 #     scales 2, 3 and 4 (each scale has its own comparison code).
 #  7. With the frontend lending its buffer every frame (RUNNER_LEND=1), the
 #     loans are kept to, and the frames pushed are the same.
+#  9. The game unloaded and loaded again in one process (RUNNER_RELOAD,
+#     as a frontend opening a second game): OpenGL comes up again and the
+#     second load compares with zero mismatched pixels.
+# 10. (Last, after check 8 if it ran.)  Every run exited cleanly, through
+#     unloading the game and the core.  Mesa's d3d12 driver (WSL2,
+#     GALLIUM_DRIVER=d3d12) unloads part of itself in eglTerminate, which
+#     crashed the core's render thread on exit while the core still
+#     terminated its EGL display.  (That driver also deadlocks on itself
+#     on this generated disc, whatever the core; with a game it runs.)
 #
 # With an interlaced game (optional; the generated disc isn't interlaced):
 #   VDP1_HWR_INTERLACED_GAME=path.cue, VDP1_HWR_INTERLACED_FRAME (a frame
@@ -182,15 +191,29 @@ else
    echo "ok 7: 2x lent: $lent frames pushed zero-copy, the same as unlent"
 fi
 
+# The game closed and opened again in one process, as a frontend does: the
+# second load must get OpenGL again (the EGL display and libraries are
+# kept from the first) and compare clean.
+OPTS="beetle_saturn_vdp1_renderer=opengl"
+run reload RUNNER_VERBOSE=1 RUNNER_RELOAD=600
+ups=$(grep -c "VDP1 hardware renderer: OpenGL" "$WORK/reload.err")
+if [ "$(cat "$WORK/reload.status")" != 0 ] || [ "$ups" != 2 ] || ! grep -q "^reload: 600 frames run" "$WORK/reload.err"; then
+   echo "FAIL 9: game loaded twice in one process: exit $(cat "$WORK/reload.status"), OpenGL came up $ups times"; grep -E "unavailable|^reload" "$WORK/reload.err" | head -3; fail=1
+else
+   check "$WORK/reload.err" "game loaded twice in one process, second load" 9
+fi
+
 if [ -n "${VDP1_HWR_INTERLACED_GAME:-}" ]; then
    IFRAME=${VDP1_HWR_INTERLACED_FRAME:-10500}
    IPRESS=${VDP1_HWR_INTERLACED_PRESS:-3600:3,3900:3,4300:3,4800:3,6000:0,9100:3,9400:3,9700:0}
    irun() # name, deinterlacer, scale, then env
    {
       name=$1; di=$2; sc=$3; shift 3
+      st=0
       env RUNNER_SYSDIR="$SYSDIR" ${PRELOAD:+LD_PRELOAD="$PRELOAD"} RUNNER_PRESS="$IPRESS" "$@" \
          "$WORK/runner$EXE" "$CORE" "$VDP1_HWR_INTERLACED_GAME" "$IFRAME" beetle_saturn_vdp1_renderer=opengl \
-         beetle_saturn_vdp1_scale="$sc" beetle_saturn_deinterlacer="$di" > "$WORK/$name.out" 2> "$WORK/$name.err" || true
+         beetle_saturn_vdp1_scale="$sc" beetle_saturn_deinterlacer="$di" > "$WORK/$name.out" 2> "$WORK/$name.err" || st=$?
+      echo "$st" > "$WORK/$name.status"
       grep -E '^frame +[0-9]+ [0-9]+x[0-9]+ ([0-9a-f]{16}|dupe)$' "$WORK/$name.out" > "$WORK/$name.h" || true
    }
    irun i4p progressive 4x RUNNER_DUMP="$WORK/i4p.ppm"
@@ -233,6 +256,19 @@ PYEOF
          echo "ok 8: 4x $di in the interlaced game: every pixel mixed gives identical frames ($(wc -l < "$WORK/i4$di.h") frames)"
       fi
    done
+fi
+
+# Every run, through unloading the game and the core, exited cleanly.  A
+# driver that unloads part of itself in eglTerminate crashed the render
+# thread on its exit (Mesa d3d12 in WSL2).
+bad=
+for s in "$WORK"/*.status; do
+   [ "$(cat "$s")" = 0 ] || bad="$bad $(basename "$s" .status)=$(cat "$s")"
+done
+if [ -n "$bad" ]; then
+   echo "FAIL 10: runs that did not exit cleanly:$bad"; fail=1
+else
+   echo "ok 10: every run exited cleanly ($(ls "$WORK"/*.status | wc -l) runs)"
 fi
 
 exit $fail

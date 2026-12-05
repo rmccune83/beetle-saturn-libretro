@@ -44,6 +44,10 @@
 **                           number) on port 0 for frames N..N+9.  A
 **                           comma-separated list (N:B,N:B:L,...) holds
 **                           each in turn; L frames instead of 10.
+**   RUNNER_RELOAD=N         after the run, unload the game, deinit, init,
+**                           load it again and run N more frames, all in
+**                           one process (a frontend opening a second
+**                           game).
 **   RUNNER_VERBOSE=1        pass the core's info-level log through.
 **   RUNNER_REALTIME=1       Windows: leave the core's time() alone.  By
 **                           default its imports of time() are pinned to
@@ -469,6 +473,18 @@ int main(int argc, char** argv)
    fprintf(stderr, "lent %lu: %lu pushed zero-copy, %lu duped\n", lend_asked, lend_zero_copy, lend_dupes);
  }
  if(wav_f) { wav_header(wav_f, (unsigned)(av.timing.sample_rate + 0.5), wav_frames); fclose(wav_f); }
+ if(getenv("RUNNER_RELOAD"))
+ {
+  /* As a frontend does when one game is closed and the next opened: the
+     core stays loaded, deinit and init in between. */
+  int again = atoi(getenv("RUNNER_RELOAD"));
+  p_retro_unload_game(); p_retro_deinit();
+  fprintf(stderr, "reload: game unloaded, loading it again\n");
+  p_retro_init();
+  if(!p_retro_load_game(&gi)) { fprintf(stderr, "load_game failed on reload\n"); return 2; }
+  for(i = 0; i < again; i++) { p_retro_run(); frames_run++; }
+  fprintf(stderr, "reload: %d frames run\n", again);
+ }
  p_retro_unload_game(); p_retro_deinit(); dlclose(h);
  free(lend_block);
  return 0;

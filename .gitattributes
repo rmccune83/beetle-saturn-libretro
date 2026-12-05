@@ -1,0 +1,2 @@
+# Run on Linux and copied to Batocera as they are: keep LF in every checkout.
+tools/batocera/** text eol=lf

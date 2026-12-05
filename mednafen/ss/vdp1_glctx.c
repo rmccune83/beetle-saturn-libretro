@@ -269,7 +269,7 @@ typedef HEGLDisplay  (*pfn_eglGetDisplay)(void*);
 typedef HEGLDisplay  (*pfn_eglGetPlatformDisplayEXT)(HEGLenum, void*, const HEGLint*);
 typedef HEGLBoolean  (*pfn_eglQueryDevicesEXT)(HEGLint, HEGLDevice*, HEGLint*);
 typedef HEGLBoolean  (*pfn_eglInitialize)(HEGLDisplay, HEGLint*, HEGLint*);
-typedef HEGLBoolean  (*pfn_eglTerminate)(HEGLDisplay);
+typedef HEGLBoolean  (*pfn_eglReleaseThread)(void);
 typedef HEGLBoolean  (*pfn_eglBindAPI)(HEGLenum);
 typedef HEGLBoolean  (*pfn_eglChooseConfig)(HEGLDisplay, const HEGLint*, HEGLConfig*, HEGLint, HEGLint*);
 typedef HEGLContext  (*pfn_eglCreateContext)(HEGLDisplay, HEGLConfig, HEGLContext, const HEGLint*);
@@ -287,7 +287,7 @@ struct vdp1_glctx
    HEGLContext ctx;
    HEGLSurface surf;
    pfn_eglGetProcAddress GetProcAddress;
-   pfn_eglTerminate Terminate;
+   pfn_eglReleaseThread ReleaseThread;
    pfn_eglDestroyContext DestroyContext;
    pfn_eglDestroySurface DestroySurface;
    pfn_eglMakeCurrent MakeCurrent;
@@ -312,6 +312,26 @@ static int glctx_has_ext(const char* list, const char* ext)
    return 0;
 }
 
+/*
+ * libEGL and libGL stay loaded, and the display stays initialized, for the
+ * life of the process: neither eglTerminate nor dlclose is ever called.
+ *
+ * - A driver may unload part of itself in eglTerminate.  Mesa's d3d12
+ *   driver (WSL2) unloads libd3d12/libdxcore there, which had registered a
+ *   thread-exit destructor for the calling thread; that thread then
+ *   crashed on exit, in glibc's TSD cleanup, jumping into unmapped code.
+ * - A display is shared by the whole process: eglGetDisplay(NULL) hands
+ *   the frontend's default display to us too, and terminating it would
+ *   pull it from under the frontend.
+ *
+ * The context and surface are destroyed, so the GPU memory is given back;
+ * what remains is the driver itself, which a second load reuses.  Both
+ * handles are set by the render thread; the next render thread is started
+ * after the previous one was joined.
+ */
+static void* glctx_egl_lib;
+static void* glctx_gl_lib;
+
 static void glctx_release(vdp1_glctx* ctx)
 {
    if (ctx->dpy)
@@ -321,12 +341,9 @@ static void glctx_release(vdp1_glctx* ctx)
          ctx->DestroySurface(ctx->dpy, ctx->surf);
       if (ctx->ctx)
          ctx->DestroyContext(ctx->dpy, ctx->ctx);
-      ctx->Terminate(ctx->dpy);
    }
-   if (ctx->gl_lib)
-      dlclose(ctx->gl_lib);
-   if (ctx->egl_lib)
-      dlclose(ctx->egl_lib);
+   if (ctx->ReleaseThread)
+      ctx->ReleaseThread();
    free(ctx);
 }
 
@@ -362,17 +379,18 @@ vdp1_glctx* vdp1_glctx_create(unsigned major, unsigned minor, char* err, size_t 
       return NULL;
    }
 
-   if (!(ctx->egl_lib = dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL)))
-      ctx->egl_lib = dlopen("libEGL.so", RTLD_NOW | RTLD_LOCAL);
-   if (!ctx->egl_lib)
+   if (!glctx_egl_lib && !(glctx_egl_lib = dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL)))
+      glctx_egl_lib = dlopen("libEGL.so", RTLD_NOW | RTLD_LOCAL);
+   if (!(ctx->egl_lib = glctx_egl_lib))
    {
       glctx_err(err, err_size, "could not load libEGL");
       glctx_release(ctx);
       return NULL;
    }
 
+   /* EGL 1.2; only frees the calling thread's EGL state. */
+   *(void**)&ctx->ReleaseThread = dlsym(ctx->egl_lib, "eglReleaseThread");
    GLCTX_SYM(pfn_eglGetProcAddress, ctx->GetProcAddress, "eglGetProcAddress");
-   GLCTX_SYM(pfn_eglTerminate, ctx->Terminate, "eglTerminate");
    GLCTX_SYM(pfn_eglDestroyContext, ctx->DestroyContext, "eglDestroyContext");
    GLCTX_SYM(pfn_eglDestroySurface, ctx->DestroySurface, "eglDestroySurface");
    GLCTX_SYM(pfn_eglMakeCurrent, ctx->MakeCurrent, "eglMakeCurrent");
@@ -494,8 +512,9 @@ vdp1_glctx* vdp1_glctx_create(unsigned major, unsigned minor, char* err, size_t 
    }
 
    /* Core functions, where eglGetProcAddress doesn't hand them out. */
-   if (!(ctx->gl_lib = dlopen("libOpenGL.so.0", RTLD_NOW | RTLD_LOCAL)))
-      ctx->gl_lib = dlopen("libGL.so.1", RTLD_NOW | RTLD_LOCAL);
+   if (!glctx_gl_lib && !(glctx_gl_lib = dlopen("libOpenGL.so.0", RTLD_NOW | RTLD_LOCAL)))
+      glctx_gl_lib = dlopen("libGL.so.1", RTLD_NOW | RTLD_LOCAL);
+   ctx->gl_lib = glctx_gl_lib;
 
    return ctx;
 }
