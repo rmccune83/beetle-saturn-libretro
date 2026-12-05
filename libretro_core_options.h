@@ -536,7 +536,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
          { "bob",        "Bob" },
          { "bob_offset", "Bob (Offset)" },
          { "fastmad",    "FastMAD (Motion Adaptive)" },
-         { "adaptive",   "Adaptive" },
+         { "adaptive",   "Adaptive (New)" },
          { "progressive", "Progressive" },
          { "off",        "Off" },
          { NULL, NULL },
@@ -547,7 +547,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "beetle_saturn_mesh_transparency",
       "Improved Mesh Transparencies",
       NULL,
-      "Replace VDP1's hardware-accurate (x ^ y) & 1 stipple, used by mesh-bit primitives, with a 50% blend against the final composited surface. The stipple looks like a visible checker on a flat panel (it relied on CRT phosphor blur). Improves the look of smoke, shadows, water, and fade effects in many games. CPU port of Kronos's GL-side improved mesh: mesh-bit pixels are routed to a parallel side-buffer instead of the main framebuffer, then VDP2 composites the side-buffer over the final surface in a late blend pass. 16-bit framebuffer only -- 8-bit paletted mode keeps the stipple regardless. Known limitation: a few games (e.g. Grandia) can show mesh residue for a frame or two during scene transitions where the game suppresses the VDP1 sprite layer through a path the side-buffer doesn't observe; toggle the option off if this is bothersome.",
+      "Software renderer only. Replace VDP1's hardware-accurate (x ^ y) & 1 stipple, used by mesh-bit primitives, with a 50% blend against the final composited surface. The stipple looks like a visible checker on a flat panel (it relied on CRT phosphor blur). Improves the look of smoke, shadows, water, and fade effects in many games. CPU port of Kronos's GL-side improved mesh: mesh-bit pixels are routed to a parallel side-buffer instead of the main framebuffer, then VDP2 composites the side-buffer over the final surface in a late blend pass. 16-bit framebuffer only -- 8-bit paletted mode keeps the stipple regardless. Known limitation: a few games (e.g. Grandia) can show mesh residue for a frame or two during scene transitions where the game suppresses the VDP1 sprite layer through a path the side-buffer doesn't observe; toggle the option off if this is bothersome.",
       NULL,
       "video",
       {
@@ -596,7 +596,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "beetle_saturn_vdp1_fill_gaps",
       "VDP1 Fill Gaps (Restart Required)",
       NULL,
-      "Above 1x: fills cracks narrower than one original pixel between neighbouring polygons, which come from edges that only meet after rounding to whole original pixels. Applied to the displayed copy only.",
+      "Above 1x only: fills cracks narrower than one original pixel between neighbouring polygons, which come from edges that only meet after rounding to whole original pixels. Applied to the displayed copy only.",
       NULL,
       "video",
       {
@@ -622,9 +622,9 @@ struct retro_core_option_v2_definition option_defs_us[] = {
    },
    {
       "beetle_saturn_vdp1_mesh_blend",
-      "VDP1 Mesh as Transparency (Restart Required)",
+      "OpenGL VDP1 Mesh as Transparency (Restart Required)",
       NULL,
-      "Above 1x: shows mesh sprites and polygons (the checkerboard games use for shadows and see-through effects) half-transparent instead. An enhancement, not what the hardware does.",
+      "OpenGL renderer and above 1x only: shows mesh sprites and polygons (the checkerboard games use for shadows and see-through effects) half-transparent instead. An enhancement, not what the hardware does.",
       NULL,
       "video",
       {
