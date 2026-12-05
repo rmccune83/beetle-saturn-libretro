@@ -1,0 +1,79 @@
+#!/bin/bash
+# Beetle Saturn HW on Batocera: the steps the installer and the boot service share.
+#
+#   saturn-hw-ctl link      put the core's two links in /usr (Batocera's root
+#                           filesystem forgets them at every reboot)
+#   saturn-hw-ctl unlink    remove those links, if they are ours
+#   saturn-hw-ctl overlay   (re)write the EmulationStation overlay from the
+#                           stock es_systems.cfg
+#   saturn-hw-ctl loadtest  load the core through its /usr link and call
+#                           retro_api_version(), as RetroArch would
+#   saturn-hw-ctl status    show what is in place
+#
+# SATURN_HW_ROOT prefixes every absolute path; only the tests set it.
+set -u
+R="${SATURN_HW_ROOT:-}"
+CORE=mednafen_saturn_hw
+DEST="$R/userdata/system/mednafen-saturn-hw"
+SO="${CORE}_libretro.so"
+INFO="${CORE}_libretro.info"
+LINK_SO="$R/usr/lib/libretro/$SO"
+LINK_INFO="$R/usr/share/libretro/info/$INFO"
+STOCK_ES="$R/usr/share/emulationstation/es_systems.cfg"
+OVERLAY="$R/userdata/system/configs/emulationstation/es_systems_saturn_hw.cfg"
+
+# ours LINK TARGET: LINK is a symlink to TARGET.
+ours() { [ -L "$1" ] && [ "$(readlink "$1")" = "$2" ]; }
+
+# place TARGET LINK: make LINK point at TARGET, refusing to touch anything
+# that is not already our link.
+place() {
+   if ours "$2" "$1"; then return 0; fi
+   if [ -e "$2" ] || [ -L "$2" ]; then
+      echo "saturn-hw: $2 exists and is not this installer's link; leaving it alone" >&2
+      return 1
+   fi
+   [ -f "$1" ] || { echo "saturn-hw: $1 is missing" >&2; return 1; }
+   mkdir -p "$(dirname "$2")" && ln -s "$1" "$2"
+}
+
+case "${1:-}" in
+   link)
+      place "$DEST/$SO" "$LINK_SO" && place "$DEST/$INFO" "$LINK_INFO"
+      ;;
+   unlink)
+      for p in "$LINK_SO:$DEST/$SO" "$LINK_INFO:$DEST/$INFO"; do
+         l="${p%%:*}"; t="${p#*:}"
+         if ours "$l" "$t"; then rm -f "$l"; fi
+      done
+      ;;
+   overlay)
+      python3 "$DEST/es_overlay.py" "$STOCK_ES" "$OVERLAY"
+      ;;
+   loadtest)
+      python3 - "$LINK_SO" <<'EOF'
+import ctypes, sys
+try:
+    lib = ctypes.CDLL(sys.argv[1])
+    v = lib.retro_api_version()
+except (OSError, AttributeError) as e:
+    sys.exit("saturn-hw: the core does not load: %s" % e)
+if v != 1:
+    sys.exit("saturn-hw: retro_api_version() returned %d, expected 1" % v)
+print("saturn-hw: core loads (libretro API %d)" % v)
+EOF
+      ;;
+   status)
+      for p in "$LINK_SO:$DEST/$SO" "$LINK_INFO:$DEST/$INFO"; do
+         l="${p%%:*}"; t="${p#*:}"
+         if ours "$l" "$t"; then echo "ok      $l"
+         elif [ -e "$l" ] || [ -L "$l" ]; then echo "foreign $l"
+         else echo "missing $l"; fi
+      done
+      if [ -f "$OVERLAY" ]; then echo "ok      $OVERLAY"; else echo "missing $OVERLAY"; fi
+      ;;
+   *)
+      echo "usage: $0 link|unlink|overlay|loadtest|status" >&2
+      exit 2
+      ;;
+esac

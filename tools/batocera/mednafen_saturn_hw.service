@@ -1,0 +1,14 @@
+#!/bin/bash
+# Batocera service for Beetle Saturn HW, installed as
+# /userdata/system/services/mednafen_saturn_hw and enabled with
+# "batocera-services enable mednafen_saturn_hw".
+# At boot it puts the core's links back in /usr (the root filesystem forgets
+# them) and rewrites the EmulationStation overlay from the stock Saturn entry,
+# so a Batocera update's emulator list is picked up.
+CTL="${SATURN_HW_ROOT:-}/userdata/system/mednafen-saturn-hw/saturn-hw-ctl"
+case "${1:-}" in
+   start)  bash "$CTL" link; l=$?; bash "$CTL" overlay; o=$?; [ $l -eq 0 ] && [ $o -eq 0 ] ;;
+   stop)   bash "$CTL" unlink ;;
+   status) bash "$CTL" status ;;
+   *)      echo "usage: $0 start|stop|status" >&2; exit 2 ;;
+esac
