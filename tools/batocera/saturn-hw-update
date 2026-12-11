@@ -1,0 +1,106 @@
+#!/bin/bash
+# Install or update Beetle Saturn HW (mednafen_saturn_hw) on Batocera 44 from
+# the latest GitHub release.
+#
+# First install, from Batocera's xterm:
+#     curl -fsSL https://github.com/rmccune83/beetle-saturn-libretro/releases/latest/download/saturn-hw-update | bash
+# Afterwards: Ports > "Beetle Saturn HW Update" in EmulationStation, or
+#     bash /userdata/system/mednafen-saturn-hw/saturn-hw-update
+#
+# Options:
+#     --check   only say whether an update is there (exit 0 = up to date,
+#               10 = update available, 1 = error)
+#     --force   reinstall even when the installed version is the latest
+#
+# The release carries three files: saturn-hw.version (line 1 the version, line
+# 2 the SHA-256 of the archive), saturn-hw.tar.gz (the saturn-hw folder that
+# make_payload.sh builds) and this script. The archive is checked against that
+# SHA-256, then its install.sh does the install (and its own checks).
+#
+# SATURN_HW_URL replaces the release URL and SATURN_HW_ROOT prefixes every
+# absolute path (tests only).
+set -u
+
+main() {
+   local R="${SATURN_HW_ROOT:-}"
+   local BASE="${SATURN_HW_URL:-https://github.com/rmccune83/beetle-saturn-libretro/releases/latest/download}"
+   local DEST="$R/userdata/system/mednafen-saturn-hw"
+   local mode=install
+   case "${1:-}" in
+      --check) mode=check ;;
+      --force) mode=force ;;
+      "") ;;
+      *) echo "usage: saturn-hw-update [--check|--force]" >&2; return 1 ;;
+   esac
+
+   echo "Beetle Saturn HW update"
+   echo ""
+   if [ -z "$R" ] && [ "$(id -u)" != 0 ]; then
+      echo "FAILED: run it as root (Batocera's xterm is root)." >&2
+      return 1
+   fi
+
+   local installed=""
+   [ -f "$DEST/VERSION" ] && installed=$(head -n 1 "$DEST/VERSION")
+   echo "installed: ${installed:-none}"
+
+   W=$(mktemp -d) || { echo "FAILED: mktemp failed." >&2; return 1; }
+   trap 'rm -rf "$W"' EXIT
+
+   if ! curl -fsSL -m 60 --retry 2 -o "$W/saturn-hw.version" "$BASE/saturn-hw.version"; then
+      echo "FAILED: cannot get $BASE/saturn-hw.version (network down, or no release yet)." >&2
+      return 1
+   fi
+   local latest sum
+   latest=$(sed -n 1p "$W/saturn-hw.version" | tr -d '\r')
+   sum=$(sed -n 2p "$W/saturn-hw.version" | tr -d '\r')
+   if ! printf '%s' "$latest" | grep -qE '^[A-Za-z0-9._+-]{1,64}$' \
+      || ! printf '%s' "$sum" | grep -qE '^[0-9a-f]{64}$'; then
+      echo "FAILED: saturn-hw.version in the release is not in the expected form." >&2
+      return 1
+   fi
+   echo "latest:    $latest"
+   echo ""
+
+   if [ "$installed" = "$latest" ] && [ "$mode" != force ]; then
+      echo "Up to date."
+      return 0
+   fi
+   if [ "$mode" = check ]; then
+      echo "An update is available."
+      return 10
+   fi
+
+   echo "Downloading $latest..."
+   if ! curl -fL -m 600 --retry 2 --progress-bar -o "$W/saturn-hw.tar.gz" "$BASE/saturn-hw.tar.gz"; then
+      echo "FAILED: cannot download $BASE/saturn-hw.tar.gz." >&2
+      return 1
+   fi
+   if [ "$(sha256sum < "$W/saturn-hw.tar.gz" | cut -d' ' -f1)" != "$sum" ]; then
+      echo "FAILED: the download does not match its SHA-256 (damaged download?). Nothing changed." >&2
+      return 1
+   fi
+   echo "download ok (SHA-256 matches)"
+
+   # Every entry must be under saturn-hw/, with no .. in it.
+   if ! tar -tzf "$W/saturn-hw.tar.gz" > "$W/list" \
+      || grep -v -E '^saturn-hw(/|$)' "$W/list" | grep -q . \
+      || grep -q -E '(^|/)\.\.(/|$)' "$W/list"; then
+      echo "FAILED: the archive does not have the expected layout. Nothing changed." >&2
+      return 1
+   fi
+   mkdir "$W/x" && tar -xzf "$W/saturn-hw.tar.gz" -C "$W/x" \
+      || { echo "FAILED: cannot unpack the archive. Nothing changed." >&2; return 1; }
+   if [ "$(head -n 1 "$W/x/saturn-hw/VERSION" 2>/dev/null)" != "$latest" ]; then
+      echo "FAILED: the archive's VERSION is not $latest. Nothing changed." >&2
+      return 1
+   fi
+   echo ""
+
+   # install.sh replaces each file with a rename, so overwriting this script
+   # while it runs is safe.
+   bash "$W/x/saturn-hw/install.sh" "$W/x/saturn-hw"
+}
+
+main "$@"
+exit $?

@@ -2,7 +2,7 @@
 # Remove the Beetle Saturn HW core (mednafen_saturn_hw) from Batocera:
 #     bash /userdata/system/mednafen-saturn-hw/uninstall.sh
 # Removes the /usr links (only if they are this installer's), the boot service,
-# the EmulationStation overlay, the lines in batocera.conf that select this core
+# the EmulationStation overlay, the Ports entry, the lines in batocera.conf that select this core
 # or set its GPU renderer options, and /userdata/system/mednafen-saturn-hw.
 # Saves, states and BIOS files are not touched.
 #
@@ -43,6 +43,16 @@ fi
 if [ -f "$CONF" ] && grep -q -E "\.core=$CORE[[:space:]]*\$|\.retroarchcore\.beetle_saturn_vdp1_" "$CONF"; then
    sed -i -E "/^saturn[^=]*\.core=$CORE[[:space:]]*\$/d; /^[^=]*\.retroarchcore\.beetle_saturn_vdp1_/d" "$CONF" \
       && say "removed this core's lines from $CONF"
+fi
+
+PORTS="$R/userdata/roms/ports"
+if [ -e "$PORTS/saturn-hw-update.sh" ] || [ -e "$PORTS/images/saturn-hw-update.png" ]; then
+   rm -f "$PORTS/saturn-hw-update.sh" "$PORTS/images/saturn-hw-update.png"
+   say "removed the Ports entry"
+fi
+if [ -f "$PORTS/gamelist.xml" ] && [ -f "$DEST/ports_entry.py" ]; then
+   python3 "$DEST/ports_entry.py" remove "$PORTS/gamelist.xml" \
+      || say "warning: could not take the entry out of $PORTS/gamelist.xml"
 fi
 
 [ -d "$DEST" ] && rm -rf "$DEST" && say "removed $DEST"

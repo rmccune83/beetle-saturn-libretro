@@ -19,6 +19,8 @@
 #     (the stock Saturn emulator list plus mednafen_saturn_hw);
 #   - installs and enables the boot service mednafen_saturn_hw, which puts the
 #     links back after each reboot;
+#   - adds "Beetle Saturn HW Update" to Ports (/userdata/roms/ports), which
+#     runs saturn-hw-update to fetch and install a newer release;
 #   - asks EmulationStation to reload its systems.
 # Undo it all with: bash /userdata/system/mednafen-saturn-hw/uninstall.sh
 #
@@ -37,7 +39,9 @@ USER_ES="$R/userdata/system/configs/emulationstation"
 OVERLAY="$USER_ES/es_systems_saturn_hw.cfg"
 LINK_SO="$R/usr/lib/libretro/$SO"
 LINK_INFO="$R/usr/share/libretro/info/$INFO"
-FILES="$SO $INFO es_overlay.py saturn-hw-ctl mednafen_saturn_hw.service install.sh uninstall.sh"
+PORTS="$R/userdata/roms/ports"
+FILES="$SO $INFO es_overlay.py saturn-hw-ctl mednafen_saturn_hw.service install.sh uninstall.sh
+saturn-hw-update saturn-hw-update-port.sh ports_entry.py saturn-hw-update.png VERSION"
 
 say()  { printf '%s\n' "$*"; }
 die()  { printf '\nNOT INSTALLED: %s\n' "$*" >&2; exit 1; }
@@ -69,7 +73,7 @@ for f in $FILES SHA256SUMS; do
 done
 ( cd "$SRC" && sha256sum -c SHA256SUMS >/dev/null 2>&1 ) \
    || die "the files in $SRC do not match SHA256SUMS (damaged copy?)."
-say "files ok: $SRC"
+say "files ok: $SRC (version $(head -n 1 "$SRC/VERSION"))"
 
 [ -f "$STOCK_ES" ] || die "$STOCK_ES not found."
 tmp_overlay=$(mktemp) || die "mktemp failed."
@@ -107,7 +111,8 @@ for f in $FILES SHA256SUMS; do
    cp "$SRC/$f" "$DEST/$f.new" && mv -f "$DEST/$f.new" "$DEST/$f" \
       || rollback "cannot copy $f to $DEST."
 done
-chmod 755 "$DEST/saturn-hw-ctl" "$DEST/install.sh" "$DEST/uninstall.sh" "$DEST/es_overlay.py"
+chmod 755 "$DEST/saturn-hw-ctl" "$DEST/install.sh" "$DEST/uninstall.sh" "$DEST/es_overlay.py" \
+          "$DEST/saturn-hw-update" "$DEST/saturn-hw-update-port.sh" "$DEST/ports_entry.py"
 say "copied to $DEST"
 
 bash "$DEST/saturn-hw-ctl" link || rollback "cannot link the core into /usr."
@@ -123,6 +128,18 @@ else
    say "warning: batocera-services not found; the links will be gone after a reboot."
 fi
 say "boot service $SVC_NAME installed and enabled"
+
+# The Ports entry is a convenience: if it cannot be added, say so and go on.
+if mkdir -p "$PORTS/images" \
+   && cp "$DEST/saturn-hw-update-port.sh" "$PORTS/saturn-hw-update.sh.new" \
+   && chmod 755 "$PORTS/saturn-hw-update.sh.new" \
+   && mv -f "$PORTS/saturn-hw-update.sh.new" "$PORTS/saturn-hw-update.sh" \
+   && cp "$DEST/saturn-hw-update.png" "$PORTS/images/saturn-hw-update.png" \
+   && python3 "$DEST/ports_entry.py" add "$PORTS/gamelist.xml"; then
+   say "Ports entry \"Beetle Saturn HW Update\" added"
+else
+   say "warning: could not add the Ports entry; update with: bash $DEST/saturn-hw-update"
+fi
 
 if curl -s -m 10 -o /dev/null "http://127.0.0.1:1234/reloadgames"; then
    say "EmulationStation is reloading its systems"
@@ -151,6 +168,9 @@ Batocera keeps these between launches. They can also go in
 
 If a game runs the stock core instead, /userdata/system/logs/batocera-launch.log
 says "libretro core mednafen_saturn_hw is not installed, using ...".
+
+To update it: Ports > "Beetle Saturn HW Update" in EmulationStation, or
+    bash /userdata/system/mednafen-saturn-hw/saturn-hw-update
 
 To remove it: bash /userdata/system/mednafen-saturn-hw/uninstall.sh
 EOF
