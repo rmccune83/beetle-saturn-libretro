@@ -2,8 +2,10 @@
 
 Beetle Saturn is the Saturn emulator from Mednafen, ported to the libretro API. This repository is a fork of [libretro/beetle-saturn-libretro](https://github.com/libretro/beetle-saturn-libretro). It adds a GPU renderer for the VDP1 (the Saturn's sprite and polygon chip), enlarged output, and more deinterlacing. Linux and Windows are tested here. macOS is as upstream, and not tested in this fork.
 
-Software 1x vs Hardware 4x w/transparencies enabled
-<img width="2824" height="960" alt="sonic-r_compare-1x-vs-4x" src="https://github.com/user-attachments/assets/a6d1fe5d-903b-404d-9d6c-fe25456def6a" />
+Software 1x vs Hardware 4x w/transparencies enabled and fill gaps
+<img width="2824" height="960" alt="sonic-r_compare-1x-vs-4x" src="https://github.com/user-attachments/assets/2bfabec8-8d8a-4604-afcb-d1dbd457e4a5" />
+<img width="2824" height="960" alt="burning-rangers_compare-1x-vs-4x" src="https://github.com/user-attachments/assets/02e2e1aa-cc85-42d6-a6b4-20734b882c48" />
+<img width="5640" height="1920" alt="zen-nihon-pro-wres_compare-1x-vs-4x-adaptive" src="https://github.com/user-attachments/assets/94e0c3a6-c6c0-45e7-874d-9d7db6a56202" />
 
 ## Beetle Saturn HW
 
@@ -152,6 +154,6 @@ Build on the machine you will run the core on.
 - Memory: 8x needs about 130 MB for the picture buffers, plus the deinterlacer history (about 130 MB for Adaptive, about 208 MB for FastMAD).
 - Tested on Windows with RetroArch and OpenGL on an AMD GPU, and on a Batocera 44 x86_64 box. The Linux build has run on a Batocera box and in WSL2 (on Mesa's software OpenGL, and on the AMD GPU through Mesa's d3d12 driver). A native Linux desktop with RetroArch has not been tested.
 
-## Licence and credits
+## License and credits
 
-Beetle Saturn is based on Mednafen's Saturn emulation and is licensed under the GNU GPL version 2 (see `COPYING`). The libretro port and this fork's changes keep the same licence.
+Beetle Saturn is based on Mednafen's Saturn emulation and is licensed under the GNU GPL version 2 (see `COPYING`). The libretro port and this fork's changes keep the same license.
