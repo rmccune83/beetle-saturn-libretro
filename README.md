@@ -2,6 +2,9 @@
 
 Beetle Saturn is the Saturn emulator from Mednafen, ported to the libretro API. This repository is a fork of [libretro/beetle-saturn-libretro](https://github.com/libretro/beetle-saturn-libretro). It adds a GPU renderer for the VDP1 (the Saturn's sprite and polygon chip), enlarged output, and more deinterlacing. Linux and Windows are tested here. macOS is as upstream, and not tested in this fork.
 
+Software 1x vs Hardware 4x w/transparencies enabled
+<img width="2824" height="960" alt="sonic-r_compare-1x-vs-4x" src="https://github.com/user-attachments/assets/a6d1fe5d-903b-404d-9d6c-fe25456def6a" />
+
 ## Beetle Saturn HW
 
 This repository builds one core, Beetle Saturn HW (`mednafen_saturn_hw_libretro`). It is the upstream Beetle Saturn core with the GPU renderer and the output features below. Build it with `make HAVE_VDP1_HWR=1`.
