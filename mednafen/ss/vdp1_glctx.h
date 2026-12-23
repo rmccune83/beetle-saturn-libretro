@@ -24,15 +24,20 @@
 #include <stddef.h>
 
 /*
- * An OpenGL core profile context of the core's own, with nothing to draw
- * on screen.  The VDP1 GPU renderer draws into textures and reads the
- * result back; the frontend presents the core's software frame as with
- * any other core, so this context has nothing to do with the frontend's.
+ * An OpenGL context of the core's own (core profile, or OpenGL ES 3.0
+ * where that is what there is), with nothing to draw on screen.  The VDP1
+ * GPU renderer draws into textures and reads the result back; the frontend
+ * presents the core's software frame as with any other core, so this
+ * context has nothing to do with the frontend's.
  *
  * Windows: WGL on a hidden window.  Linux and other EGL systems: EGL on
  * the surfaceless platform, else the device platform, else the default
  * display.  The libraries are loaded when a context is first wanted, so
- * the core neither links against them nor needs them to load.
+ * the core neither links against them nor needs them to load.  If the
+ * environment variable MDFN_SS_VDP1_HWR_GLES is set to a non-zero number,
+ * the context is OpenGL ES 3.0, to test what iOS gets.
+ *
+ * iOS: an EAGLContext, OpenGL ES 3.0 (vdp1_glctx_ios.m).
  *
  * Everything for one context happens on one thread: create, use, destroy.
  */
@@ -41,9 +46,13 @@ typedef struct vdp1_glctx vdp1_glctx;
 /* Any function; cast to the right type before calling. */
 typedef void (*vdp1_glproc)(void);
 
-/* Creates a context of at least major.minor and makes it current on the
-   calling thread.  On failure returns NULL with a reason in err. */
+/* Creates a context of at least major.minor, or of OpenGL ES 3.0, and makes
+   it current on the calling thread.  On failure returns NULL with a reason
+   in err. */
 vdp1_glctx* vdp1_glctx_create(unsigned major, unsigned minor, char* err, size_t err_size);
+
+/* Whether the context is OpenGL ES. */
+int vdp1_glctx_is_gles(const vdp1_glctx* ctx);
 
 /* Address of an OpenGL function, core or extension, or NULL.  The
    context must be current on the calling thread. */
@@ -51,5 +60,12 @@ vdp1_glproc vdp1_glctx_get_proc(vdp1_glctx* ctx, const char* name);
 
 /* Releases the context from the calling thread and destroys it. */
 void vdp1_glctx_destroy(vdp1_glctx* ctx);
+
+/* iOS kills an app that uses the GPU in the background.  Has cb called with
+   1 when the app enters the background, which isn't complete before cb
+   returns, and with 0 whenever the app has become active (which needn't
+   have been in the background before); NULL stops that.  To be called on
+   the main thread, as cb is.  Does nothing on other systems. */
+void vdp1_glctx_watch_background(void (*cb)(int in_background));
 
 #endif

@@ -1,5 +1,6 @@
 SOURCES_CXX :=
 SOURCES_C   :=
+SOURCES_OBJC :=
 
 LIBRETRO_COMM_DIR := $(CORE_DIR)/libretro-common
 MEDNAFEN_DIR := $(CORE_DIR)/mednafen
@@ -13,7 +14,8 @@ ifeq ($(NEED_THREADING), 1)
 endif
 
 # VDP1 GPU renderer: needs its own render thread, and an offscreen
-# OpenGL context (WGL or EGL, loaded at run time; nothing is linked).
+# OpenGL context (WGL or EGL, loaded at run time, nothing is linked; or
+# EAGL on iOS).
 ifeq ($(HAVE_VDP1_HWR), 1)
 ifeq ($(NEED_THREADING), 1)
    FLAGS += -DHAVE_VDP1_HWR
@@ -179,6 +181,9 @@ ifeq ($(HAVE_VDP1_HWR), 1)
 ifeq ($(NEED_THREADING), 1)
 SOURCES_C +=	 $(CORE_EMU_DIR)/vdp1_hwr.c \
                  $(CORE_EMU_DIR)/vdp1_glctx.c
+ifneq (,$(findstring ios,$(platform)))
+SOURCES_OBJC +=	 $(CORE_EMU_DIR)/vdp1_glctx_ios.m
+endif
 endif
 endif
 

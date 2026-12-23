@@ -61,6 +61,11 @@
  * eventcount to park on.  At scale 1 a pass the render thread has no room
  * for is dropped; above it, the emulation thread waits for room, since
  * what is drawn is displayed.
+ *
+ * In the background (iOS), nothing may be sent to the GPU.  On the way
+ * there, the main thread waits until the render thread has finished what it
+ * was handed and parked; until the app is back, no passes are recorded, and
+ * sprites are displayed at the original size.
  */
 
 #include <stdlib.h>
@@ -146,7 +151,7 @@ enum
    thread can report them without anything shared. */
 enum
 {
- EC_SKIPPED = 0,	/* Passes not handed over: aborted, CPU writes. */
+ EC_SKIPPED = 0,	/* Passes not handed over: aborted, CPU writes, app sent to the background. */
  EC_DROPPED,		/* Passes dropped because the render thread was behind. */
  EC_FB_MODE,		/* Software copies: framebuffer mode, */
  EC_SYSCLIP,		/* ...system clip, */
@@ -237,9 +242,12 @@ static retro_atomic_int_t PresentProgress;	/* Render thread: sequence number * 1
 static retro_eventcount_t QWakeEC;		/* Work, or the exit request, for the render thread. */
 static retro_eventcount_t QSpaceEC;		/* A slot came free. */
 static retro_eventcount_t PresentEC;		/* Output copy progress, and the render thread's init status. */
-static unsigned ECInitMask;	/* Which of the three eventcounts are initialized. */
+static unsigned ECInitMask;	/* Which of the four eventcounts are initialized. */
 static sthread_t* RThread;
 static char RTInfo[256];			/* Render thread: GL renderer string, or why init failed. */
+static retro_atomic_int_t SuspendReq;		/* Main thread: counts moves to the background and back; odd while there. */
+static retro_atomic_int_t SuspendAck;		/* Render thread: the SuspendReq it has complied with. */
+static retro_eventcount_t SuspendEC;		/* SuspendAck, for the main thread. */
 
 #define PresentBands 8
 #define PresentBandLines (FBH / PresentBands)
@@ -502,6 +510,11 @@ static unsigned ComputeVerts(const uint16_t* cmd, const int32_t lx, const int32_
  *
  */
 
+static INLINE bool Suspended(void)
+{
+ return retro_atomic_load_acquire_int(&SuspendReq) & 1;
+}
+
 /* Takes the next slot for filling.  At scale 1 a full ring means the pass
    is dropped; above it, waits for the render thread to free a slot. */
 static bool AcquireSlot(void)
@@ -554,6 +567,12 @@ static bool HandOver(void)
  const size_t keep_from = (OpenPrimOffs != NO_OPEN_PRIM) ? OpenPrimOffs : CurLen;
  const size_t carry = CurLen - keep_from;
  const uint16_t* const carry_src = CurBuf + keep_from;
+
+ if(Suspended())
+ {
+  PassValid = false;
+  return false;
+ }
 
  PublishSlot(keep_from);
 
@@ -860,6 +879,9 @@ void VDP1_HWR_PassBegin(void)
  PassFallbacks = 0;
  Pending.valid = false;
 
+ if(Suspended())
+  return;
+
  /* An earlier pass that was given up keeps its slot, unpublished. */
  if(!CurOpen && !AcquireSlot())
   return;
@@ -1016,7 +1038,7 @@ void VDP1_HWR_FrameStart(void)
   NewEpoch[(VDP1_FBDrawWhichPtr == VDP1_FB[1])] = true;
  }
 
- if(Scale <= 1)
+ if(Scale <= 1 || Suspended())
   return;
 
  disp = (VDP1_FBDrawWhichPtr == VDP1_FB[1]) ? 0 : 1;
@@ -1142,7 +1164,7 @@ void VDP1_HWR_PassEnd(const bool aborted)
  Pending.valid = false;
  OpenPrimOffs = NO_OPEN_PRIM;
 
- if(aborted || PassDirty)
+ if(aborted || PassDirty || Suspended())
  {
   /* Keep the slot for the next pass; pieces already handed over are
      harmless, as nothing vouches for them. */
@@ -1212,7 +1234,6 @@ void VDP1_HWR_PassEnd(const bool aborted)
  X(void, DeleteFramebuffers, (int32_t, const uint32_t*))	\
  X(void, FramebufferTexture2D, (uint32_t, uint32_t, uint32_t, uint32_t, int32_t))	\
  X(uint32_t, CheckFramebufferStatus, (uint32_t))	\
- X(void, BlitFramebuffer, (int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint32_t, uint32_t))	\
  X(uint32_t, CreateShader, (uint32_t))	\
  X(void, ShaderSource, (uint32_t, int32_t, const char* const*, const int32_t*))	\
  X(void, CompileShader, (uint32_t))	\
@@ -1271,9 +1292,11 @@ enum
  HGL_ARRAY_BUFFER = 0x8892,
  HGL_STREAM_DRAW = 0x88E0,
  HGL_STREAM_READ = 0x88E1,
+ HGL_RGBA = 0x1908,
  HGL_RGBA8 = 0x8058,
  HGL_BGRA = 0x80E1,
  HGL_UNSIGNED_BYTE = 0x1401,
+ HGL_UNSIGNED_INT = 0x1405,
  HGL_PIXEL_PACK_BUFFER = 0x88EB,
  HGL_MAP_READ_BIT = 0x0001,
  HGL_FRAGMENT_SHADER = 0x8B30,
@@ -1281,9 +1304,6 @@ enum
  HGL_COMPILE_STATUS = 0x8B81,
  HGL_LINK_STATUS = 0x8B82,
  HGL_FRAMEBUFFER_COMPLETE = 0x8CD5,
- HGL_READ_FRAMEBUFFER = 0x8CA8,
- HGL_DRAW_FRAMEBUFFER = 0x8CA9,
- HGL_COLOR_BUFFER_BIT = 0x4000,
  HGL_COLOR_ATTACHMENT0 = 0x8CE0,
  HGL_FRAMEBUFFER = 0x8D40,
  HGL_RGBA16UI = 0x8D76,
@@ -1358,6 +1378,8 @@ static int16_t TriBuf[TRI_MAX * TI__COUNT];
 static size_t TriCount;
 
 static vdp1_glctx* GLCtx;
+static bool GLES;			/* The context is OpenGL ES 3.0. */
+static uint32_t GLPackFormat;		/* Pixel format the output copies are read back in; see the output shader. */
 static uint32_t GLTriProg, GLTriVAO, GLTriVBO;
 static int32_t GLTriEpochLoc;
 static uint32_t PassTriPrims;
@@ -1369,7 +1391,7 @@ static uint32_t GLPackTex, GLPackFBO, GLPackProg;	/* Output copies for display: 
 static int32_t GLPackEpochLoc;
 static uint32_t GLPackPBO[PresentBands];	/* Output copies are read back through these, a band of lines each. */
 static size_t GLPackPBOSize;
-static uint32_t GLUpTex, GLUpFBO;
+static uint32_t GLUpTex, GLUpProg;	/* What is copied from the software framebuffer above scale 1, and what enlarges it. */
 static uint16_t FBEpoch[2];
 static uint32_t FBPrims[2];	/* Primitives drawn into each framebuffer since its epoch began. */
 static uint32_t CurPrimSerial;	/* Number of the primitive being drawn, stored with each pixel; at most 0xFFFE. */
@@ -1385,7 +1407,8 @@ static int CurCLUTRow;				/* Its row in CLUTBuf, or -1 if it's not in there (yet
 static int32_t GLSerialBaseLoc;
 static uint16_t ReadbackBuf[FBW * FBH];
 static uint8_t CatBuf[FBW * FBH];
-static uint16_t TexelBuf[FBW * FBH * 4];	/* Framebuffer texels on their way to or from the GPU: word, category, primitive, epoch. */
+static uint16_t TexelBuf[FBW * FBH * 4];	/* Framebuffer texels on their way to the GPU: word, category, primitive, epoch. */
+static uint32_t ReadTexelBuf[FBW * FBH * 4];	/* ...and back; as 32-bit values, the only type OpenGL ES 3.0 promises. */
 static uint16_t RVRAM[0x40000];		/* The render thread's copy of VRAM. */
 static uint16_t InitBuf[FBW * FBH];	/* Scale 1: the framebuffer at the start of the pass, to classify mismatches. */
 static bool InitValid;
@@ -1489,15 +1512,30 @@ static unsigned CountLines(const char* const* src)
  return n;
 }
 
+#define SHADER_SRC_MAX 512
+
+/* The first line of the source is its #version, for OpenGL 3.3; everything
+   after it is the same for OpenGL ES 3.0, given the default precisions. */
 static uint32_t CompileShader(const uint32_t type, const char* const* src)
 {
+ static const char* const gles_version =
+	"#version 300 es\n"
+	"precision highp float;\n"
+	"precision highp int;\n"
+	"precision highp usampler2D;\n";
+ const char* lines[SHADER_SRC_MAX];
+ const unsigned count = HWR_MIN(CountLines(src), SHADER_SRC_MAX);
  const uint32_t sh = glCreateShader(type);
  int32_t status = 0;
 
  if(!sh)
   return 0;
 
- glShaderSource(sh, (int32_t)CountLines(src), src, NULL);
+ memcpy(lines, src, count * sizeof(lines[0]));
+ if(GLES)
+  lines[0] = gles_version;
+
+ glShaderSource(sh, (int32_t)count, lines, NULL);
  glCompileShader(sh);
  glGetShaderiv(sh, HGL_COMPILE_STATUS, &status);
 
@@ -1556,8 +1594,7 @@ static uint32_t RT_MakeProgram(const char* const* vs_src, const char* const* fs_
  * exact bounds (and leaves a plain copy when not filling); much faster on
  * some GPUs.  packed: the variant that makes the output copy for display.
  */
-#define FILL_SRC_MAX 512
-static const char* FillSrc[FILL_SRC_MAX];
+static const char* FillSrc[SHADER_SRC_MAX];
 static char FillLineScale[64], FillLineFill[64], FillLineMask[64], FillLineMax[64];
 
 static const char* const* BuildFillSource(const bool packed)
@@ -1571,7 +1608,7 @@ static const char* const* BuildFillSource(const bool packed)
  sprintf(FillLineMask, "const int uMask = %d;\n", MeshBlend ? 1 : 0);
  sprintf(FillLineMax, "const int MAX_SCALE = %u;\n", HWR_MAX(2, Scale));
 
- for(i = 0; src[i] && n < (FILL_SRC_MAX - 2); i++)
+ for(i = 0; src[i] && n < (SHADER_SRC_MAX - 2); i++)
  {
   const char* line = src[i];
 
@@ -1595,7 +1632,7 @@ static const char* const* BuildFillSource(const bool packed)
  return FillSrc;
 }
 
-static uint32_t MakeTexture(const unsigned unit, const uint32_t iformat, const int32_t w, const int32_t h, const uint32_t format)
+static uint32_t MakeTexture(const unsigned unit, const uint32_t iformat, const int32_t w, const int32_t h, const uint32_t format, const uint32_t type)
 {
  uint32_t tex = 0;
 
@@ -1607,7 +1644,7 @@ static uint32_t MakeTexture(const unsigned unit, const uint32_t iformat, const i
  glTexParameteri(HGL_TEXTURE_2D, HGL_TEXTURE_MAG_FILTER, HGL_NEAREST);
  glTexParameteri(HGL_TEXTURE_2D, HGL_TEXTURE_WRAP_S, HGL_CLAMP_TO_EDGE);
  glTexParameteri(HGL_TEXTURE_2D, HGL_TEXTURE_WRAP_T, HGL_CLAMP_TO_EDGE);
- glTexImage2D(HGL_TEXTURE_2D, 0, iformat, w, h, 0, format, HGL_UNSIGNED_SHORT, NULL);
+ glTexImage2D(HGL_TEXTURE_2D, 0, iformat, w, h, 0, format, type, NULL);
 
  return tex;
 }
@@ -1621,6 +1658,9 @@ static bool RT_InitGL(void)
 
  if(!(GLCtx = vdp1_glctx_create(3, 3, RTInfo, sizeof(RTInfo))))
   return false;
+
+ GLES = vdp1_glctx_is_gles(GLCtx);
+ GLPackFormat = GLES ? HGL_RGBA : HGL_BGRA;
 
 #define HWR_GLLOAD(ret, name, args)									\
  if(!(gl##name = (ret (HWR_GLAPI *) args)vdp1_glctx_get_proc(GLCtx, "gl" #name)))	\
@@ -1638,28 +1678,19 @@ static bool RT_InitGL(void)
 
  /* Framebuffer: raw VDP1 framebuffer words, not colours, plus the category
     of the primitive that drew each pixel. */
- GLVRAMTex = MakeTexture(TU_VRAM, HGL_R16UI, 512, VRAMWords / 512, HGL_RED_INTEGER);
- GLBgTex = MakeTexture(TU_BG, HGL_RGBA16UI, FBW * Scale, FBH * Scale, HGL_RGBA_INTEGER);
- GLCLUTTex = MakeTexture(TU_CLUT, HGL_R16UI, 16, CLUTRowsMax, HGL_RED_INTEGER);
+ GLVRAMTex = MakeTexture(TU_VRAM, HGL_R16UI, 512, VRAMWords / 512, HGL_RED_INTEGER, HGL_UNSIGNED_SHORT);
+ GLBgTex = MakeTexture(TU_BG, HGL_RGBA16UI, FBW * Scale, FBH * Scale, HGL_RGBA_INTEGER, HGL_UNSIGNED_SHORT);
+ GLCLUTTex = MakeTexture(TU_CLUT, HGL_R16UI, 16, CLUTRowsMax, HGL_RED_INTEGER, HGL_UNSIGNED_SHORT);
 
- GLUpTex = MakeTexture(TU_SCRATCH, HGL_RGBA16UI, FBW, FBH, HGL_RGBA_INTEGER);
- glGenFramebuffers(1, &GLUpFBO);
- glBindFramebuffer(HGL_FRAMEBUFFER, GLUpFBO);
- glFramebufferTexture2D(HGL_FRAMEBUFFER, HGL_COLOR_ATTACHMENT0, HGL_TEXTURE_2D, GLUpTex, 0);
-
- if(glCheckFramebufferStatus(HGL_FRAMEBUFFER) != HGL_FRAMEBUFFER_COMPLETE)
- {
-  strlcpy(RTInfo, "upload framebuffer object is incomplete", sizeof(RTInfo));
-  return false;
- }
+ GLUpTex = MakeTexture(TU_SCRATCH, HGL_RGBA16UI, FBW, FBH, HGL_RGBA_INTEGER, HGL_UNSIGNED_SHORT);
  CLUTRows = 0;
  CurCLUTRow = -1;
- GLOutTex = MakeTexture(TU_OUTPUT, HGL_R16UI, FBW * Scale, FBH * Scale, HGL_RED_INTEGER);
+ GLOutTex = MakeTexture(TU_OUTPUT, HGL_R16UI, FBW * Scale, FBH * Scale, HGL_RED_INTEGER, HGL_UNSIGNED_SHORT);
  glGenFramebuffers(1, &GLOutFBO);
  glBindFramebuffer(HGL_FRAMEBUFFER, GLOutFBO);
  glFramebufferTexture2D(HGL_FRAMEBUFFER, HGL_COLOR_ATTACHMENT0, HGL_TEXTURE_2D, GLOutTex, 0);
 
- GLPackTex = MakeTexture(TU_OUTPUT, HGL_RGBA8, PresentRowWords / 2, FBH * Scale, HGL_BGRA);
+ GLPackTex = MakeTexture(TU_OUTPUT, HGL_RGBA8, PresentRowWords / 2, FBH * Scale, GLPackFormat, HGL_UNSIGNED_BYTE);
  glGenFramebuffers(1, &GLPackFBO);
  glBindFramebuffer(HGL_FRAMEBUFFER, GLPackFBO);
  glFramebufferTexture2D(HGL_FRAMEBUFFER, HGL_COLOR_ATTACHMENT0, HGL_TEXTURE_2D, GLPackTex, 0);
@@ -1674,7 +1705,7 @@ static bool RT_InitGL(void)
  {
   static const uint32_t bufs[1] = { HGL_COLOR_ATTACHMENT0 };
 
-  GLTexFB[i] = MakeTexture(TU_SCRATCH, HGL_RGBA16UI, FBW * Scale, FBH * Scale, HGL_RGBA_INTEGER);
+  GLTexFB[i] = MakeTexture(TU_SCRATCH, HGL_RGBA16UI, FBW * Scale, FBH * Scale, HGL_RGBA_INTEGER, HGL_UNSIGNED_SHORT);
 
   glGenFramebuffers(1, &GLFBOFB[i]);
   glBindFramebuffer(HGL_FRAMEBUFFER, GLFBOFB[i]);
@@ -1710,6 +1741,13 @@ static bool RT_InitGL(void)
  glUseProgram(GLFillProg);
  glUniform1i(glGetUniformLocation(GLFillProg, "uFB"), TU_SCRATCH);
  GLFillEpochLoc = glGetUniformLocation(GLFillProg, "uEpoch");
+
+ if(!(GLUpProg = RT_MakeProgram(vdp1_hwr_output_vs, vdp1_hwr_upload_fs)))
+  return false;
+
+ glUseProgram(GLUpProg);
+ glUniform1i(glGetUniformLocation(GLUpProg, "uUp"), TU_SCRATCH);
+ glUniform1i(glGetUniformLocation(GLUpProg, "uScale"), Scale);
 
  if(!(GLProg = RT_MakeProgram(vdp1_hwr_line_vs, vdp1_hwr_line_fs)))
   return false;
@@ -1794,14 +1832,16 @@ static bool RT_InitGL(void)
   const char* v = (const char*)glGetString(HGL_VERSION);
 
   strlcpy(RTInfo, r ? r : "?", sizeof(RTInfo));
-  strlcat(RTInfo, ", OpenGL ", sizeof(RTInfo));
+  strlcat(RTInfo, GLES ? ", " : ", OpenGL ", sizeof(RTInfo));	/* (An ES version string says "OpenGL ES" itself.) */
   strlcat(RTInfo, v ? v : "?", sizeof(RTInfo));
  }
 
  return true;
 }
 
-static void RT_KillGL(void)
+/* abandon: the GPU can't be used anymore; leave the context and everything
+   in it to the process' end. */
+static void RT_KillGL(const bool abandon)
 {
  unsigned i;
 
@@ -1810,7 +1850,7 @@ static void RT_KillGL(void)
 
  /* Functions are only loaded if all of them were found; a partial load
     leaves some NULL, and nothing below is called through one. */
- if(glDeleteProgram && glDeleteBuffers && glDeleteVertexArrays && glDeleteFramebuffers && glDeleteTextures)
+ if(!abandon && glDeleteProgram && glDeleteBuffers && glDeleteVertexArrays && glDeleteFramebuffers && glDeleteTextures)
  {
   if(GLTriProg) glDeleteProgram(GLTriProg);
   if(GLTriVBO) glDeleteBuffers(1, &GLTriVBO);
@@ -1835,7 +1875,7 @@ static void RT_KillGL(void)
    if(GLFBOFB[i]) glDeleteFramebuffers(1, &GLFBOFB[i]);
    if(GLTexFB[i]) glDeleteTextures(1, &GLTexFB[i]);
   }
-  if(GLUpFBO) glDeleteFramebuffers(1, &GLUpFBO);
+  if(GLUpProg) glDeleteProgram(GLUpProg);
   if(GLUpTex) glDeleteTextures(1, &GLUpTex);
   if(GLBgTex) glDeleteTextures(1, &GLBgTex);
   if(GLCLUTTex) glDeleteTextures(1, &GLCLUTTex);
@@ -1848,10 +1888,11 @@ static void RT_KillGL(void)
  memset(GLPackPBO, 0, sizeof(GLPackPBO));
  GLPackPBOSize = 0;
  GLFBOFB[0] = GLFBOFB[1] = GLTexFB[0] = GLTexFB[1] = 0;
- GLUpFBO = GLUpTex = 0;
+ GLUpProg = GLUpTex = 0;
  GLProg = GLVBO = GLVAO = GLFBO = GLTex = GLBgTex = GLVRAMTex = GLCLUTTex = 0;
 
- vdp1_glctx_destroy(GLCtx);
+ if(!abandon)
+  vdp1_glctx_destroy(GLCtx);
  GLCtx = NULL;
 }
 
@@ -2808,12 +2849,12 @@ static void RT_Compare(const uint16_t* ref)
  uint32_t interior = 0;
  size_t i;
 
- glReadPixels(0, 0, FBW, FBH, HGL_RGBA_INTEGER, HGL_UNSIGNED_SHORT, TexelBuf);
+ glReadPixels(0, 0, FBW, FBH, HGL_RGBA_INTEGER, HGL_UNSIGNED_INT, ReadTexelBuf);
 
  for(i = 0; i < FBWords; i++)
  {
-  ReadbackBuf[i] = TexelBuf[(i << 2) + 0];
-  CatBuf[i] = (uint8_t)TexelBuf[(i << 2) + 1];
+  ReadbackBuf[i] = (uint16_t)ReadTexelBuf[(i << 2) + 0];
+  CatBuf[i] = (uint8_t)ReadTexelBuf[(i << 2) + 1];
  }
 
  for(i = 0; i < FBWords; i++)
@@ -2925,7 +2966,7 @@ static void RT_Present(const unsigned which, const uint32_t seq)
   if(use_pbo)
   {
    glBindBuffer(HGL_PIXEL_PACK_BUFFER, GLPackPBO[i]);
-   glReadPixels(0, y0, w, h, HGL_BGRA, HGL_UNSIGNED_BYTE, NULL);
+   glReadPixels(0, y0, w, h, GLPackFormat, HGL_UNSIGNED_BYTE, NULL);
   }
  }
 
@@ -2953,7 +2994,7 @@ static void RT_Present(const unsigned which, const uint32_t seq)
   if(!done)
   {
    glBindBuffer(HGL_PIXEL_PACK_BUFFER, 0);
-   glReadPixels(0, i * PresentBandLines * Scale, w, PresentBandLines * Scale, HGL_BGRA, HGL_UNSIGNED_BYTE, dest);
+   glReadPixels(0, i * PresentBandLines * Scale, w, PresentBandLines * Scale, GLPackFormat, HGL_UNSIGNED_BYTE, dest);
   }
 
   RT_PublishPresent(seq, i + 1);
@@ -3059,10 +3100,14 @@ static void RT_RenderPass(const uint16_t* p, const size_t len)
 
 	  glBindTexture(HGL_TEXTURE_2D, GLUpTex);
 	  glTexSubImage2D(HGL_TEXTURE_2D, 0, ux, uy, uw, uh, HGL_RGBA_INTEGER, HGL_UNSIGNED_SHORT, TexelBuf);
+	  glUseProgram(GLUpProg);
+	  glBindVertexArray(GLFillVAO);
+	  glViewport(ux * S, uy * S, uw * S, uh * S);
+	  glDrawArraysInstanced(HGL_TRIANGLE_STRIP, 0, 4, 1);
+	  glViewport(0, 0, FBW * S, FBH * S);
+	  glBindVertexArray(GLVAO);
+	  glUseProgram(GLProg);
 	  glBindTexture(HGL_TEXTURE_2D, GLTex);
-	  glBindFramebuffer(HGL_READ_FRAMEBUFFER, GLUpFBO);
-	  glBlitFramebuffer(ux, uy, ux + uw, uy + uh, ux * S, uy * S, (ux + uw) * S, (uy + uh) * S, HGL_COLOR_BUFFER_BIT, HGL_NEAREST);
-	  glBindFramebuffer(HGL_READ_FRAMEBUFFER, GLFBO);
 	 }
 	 else
 	  glTexSubImage2D(HGL_TEXTURE_2D, 0, p[0], p[1], p[2], p[3], HGL_RGBA_INTEGER, HGL_UNSIGNED_SHORT, TexelBuf);
@@ -3144,12 +3189,13 @@ static void RT_RenderPass(const uint16_t* p, const size_t len)
 static void RThreadEntry(void* data)
 {
  uint32_t cons = 0;
+ int ack = 0;	/* SuspendAck; odd while suspended. */
  const bool ok = RT_InitGL();
 
  (void)data;
 
  if(!ok)
-  RT_KillGL();
+  RT_KillGL(false);
 
  retro_atomic_store_release_int(&RTInitStatus, ok ? 1 : -1);
  retro_eventcount_notify(&PresentEC);
@@ -3159,7 +3205,7 @@ static void RThreadEntry(void* data)
 
  for(;;)
  {
-  if((uint32_t)retro_atomic_load_acquire_int(&QPush) != cons)
+  if(!(ack & 1) && (uint32_t)retro_atomic_load_acquire_int(&QPush) != cons)
   {
    const unsigned slot = cons % HWR_QSLOTS;
 
@@ -3171,21 +3217,59 @@ static void RThreadEntry(void* data)
    continue;
   }
 
-  /* Only once everything handed over has been done. */
+  if(retro_atomic_load_acquire_int(&SuspendReq) != ack)
+  {
+   const int req = retro_atomic_load_acquire_int(&SuspendReq);
+
+   if((req & 1) && !(ack & 1))
+    glFinish();
+
+   ack = req;
+   retro_atomic_store_release_int(&SuspendAck, ack);
+   retro_eventcount_notify(&SuspendEC);
+   continue;
+  }
+
+  /* Only once everything handed over has been done (or can't be). */
   if(retro_atomic_load_acquire_int(&RTExitReq))
    break;
 
   {
    const int key = retro_eventcount_prepare_wait(&QWakeEC);
 
-   if((uint32_t)retro_atomic_load_acquire_int(&QPush) == cons && !retro_atomic_load_acquire_int(&RTExitReq))
+   if(((ack & 1) || (uint32_t)retro_atomic_load_acquire_int(&QPush) == cons) && retro_atomic_load_acquire_int(&SuspendReq) == ack && !retro_atomic_load_acquire_int(&RTExitReq))
     retro_eventcount_commit_wait(&QWakeEC, key);
    else
     retro_eventcount_cancel_wait(&QWakeEC);
   }
  }
 
- RT_KillGL();
+ RT_KillGL(ack & 1);
+}
+
+/*
+ * Main thread: the app has entered the background, or left it (or was never
+ * there).  On entering, returns once the render thread is done with the GPU.
+ */
+static void SetBackground(int in_background)
+{
+ const int req = retro_atomic_load_acquire_int(&SuspendReq);
+
+ if((req & 1) == in_background)
+  return;
+
+ retro_atomic_store_release_int(&SuspendReq, (int)((unsigned)req + 1));
+ retro_eventcount_notify(&QWakeEC);
+
+ while(in_background && retro_atomic_load_acquire_int(&SuspendAck) != (int)((unsigned)req + 1))
+ {
+  const int key = retro_eventcount_prepare_wait(&SuspendEC);
+
+  if(retro_atomic_load_acquire_int(&SuspendAck) != (int)((unsigned)req + 1))
+   retro_eventcount_commit_wait(&SuspendEC, key);
+  else
+   retro_eventcount_cancel_wait(&SuspendEC);
+ }
 }
 
 /*
@@ -3246,6 +3330,8 @@ void VDP1_HWR_Init(const unsigned renderer, const unsigned scale, const bool fil
  retro_atomic_int_init(&RTExitReq, 0);
  retro_atomic_int_init(&RTInitStatus, 0);
  retro_atomic_int_init(&PresentProgress, 0);
+ retro_atomic_int_init(&SuspendReq, 0);
+ retro_atomic_int_init(&SuspendAck, 0);
 
  /* Everything the renderer needs during play, allocated now. */
  SlotMem = (uint16_t*)malloc((size_t)HWR_QSLOTS * HWR_SLOT_WORDS * sizeof(uint16_t));
@@ -3266,7 +3352,9 @@ void VDP1_HWR_Init(const unsigned renderer, const unsigned scale, const bool fil
   ECInitMask |= 2;
  if(retro_eventcount_init(&PresentEC))
   ECInitMask |= 4;
- if(ECInitMask != 7)
+ if(retro_eventcount_init(&SuspendEC))
+  ECInitMask |= 8;
+ if(ECInitMask != 15)
  {
   log_cb(RETRO_LOG_WARN, "VDP1 hardware renderer unavailable, using the software renderer: no eventcount\n");
   VDP1_HWR_Kill();
@@ -3306,6 +3394,7 @@ void VDP1_HWR_Init(const unsigned renderer, const unsigned scale, const bool fil
  if(ForceModes)
   log_cb(RETRO_LOG_WARN, " MDFN_SS_VDP1_HWR_FORCEMODES is set: drawing commands are being altered for testing; the game will not look right.\n");
 
+ vdp1_glctx_watch_background(SetBackground);
  VDP1_HWR_Active = true;
 }
 
@@ -3315,6 +3404,7 @@ void VDP1_HWR_Kill(void)
  unsigned i;
 
  VDP1_HWR_Active = false;
+ vdp1_glctx_watch_background(NULL);
 
  if(RThread)
  {
@@ -3334,6 +3424,8 @@ void VDP1_HWR_Kill(void)
   retro_eventcount_free(&QSpaceEC);
  if(ECInitMask & 4)
   retro_eventcount_free(&PresentEC);
+ if(ECInitMask & 8)
+  retro_eventcount_free(&SuspendEC);
  ECInitMask = 0;
 
  free(SlotMem);

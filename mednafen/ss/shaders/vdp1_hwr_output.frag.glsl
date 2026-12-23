@@ -5,7 +5,8 @@ uniform int uFill;
 uniform int uMask;
 uniform int uEpoch;
 #ifdef PACKED
-// Output copy for display: two words per texel, read back as bytes(GL_BGRA order), which drivers handle fastest.
+// Output copy for display: two words per texel, read back as bytes: in GL_BGRA order, which drivers handle fastest, or
+// in GL_RGBA order in OpenGL ES, which has no other.
 layout(location = 0) out vec4 oPacked;
 #else
 layout(location = 0) out uvec4 oOut;
@@ -175,8 +176,12 @@ void main()
   w1 = OutPix(ivec2(p.x * 2 + 1, p.y)).r;
  }
 
- // Memory order of GL_BGRA: B, G, R, A = low and high byte of w0, low and high byte of w1.
+ // In memory: low and high byte of w0, low and high byte of w1.
+#ifdef GL_ES
+ oPacked = vec4(float(w0 & 0xFFu), float(w0 >> 8), float(w1 & 0xFFu), float(w1 >> 8)) * (1.0 / 255.0);
+#else
  oPacked = vec4(float(w1 & 0xFFu), float(w0 >> 8), float(w0 & 0xFFu), float(w1 >> 8)) * (1.0 / 255.0);
+#endif
 #else
  oOut = OutPix(p);
 #endif

@@ -21,9 +21,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
 #include <compat/strl.h>
 
 #include "vdp1_glctx.h"
+
+#if !defined(__APPLE__) || !TARGET_OS_IOS	/* iOS: vdp1_glctx_ios.m */
 
 static void glctx_err(char* err, size_t err_size, const char* msg)
 {
@@ -211,6 +217,12 @@ vdp1_glctx* vdp1_glctx_create(unsigned major, unsigned minor, char* err, size_t 
    return ctx;
 }
 
+int vdp1_glctx_is_gles(const vdp1_glctx* ctx)
+{
+   (void)ctx;
+   return 0;
+}
+
 vdp1_glproc vdp1_glctx_get_proc(vdp1_glctx* ctx, const char* name)
 {
    PROC p = ctx->GetProcAddressWGL(name);
@@ -253,6 +265,8 @@ typedef unsigned int HEGLenum;
 #define HEGL_PBUFFER_BIT                    0x0001
 #define HEGL_RENDERABLE_TYPE                0x3040
 #define HEGL_OPENGL_BIT                     0x0008
+#define HEGL_OPENGL_ES3_BIT                 0x0040
+#define HEGL_OPENGL_ES_API                  0x30A0
 #define HEGL_OPENGL_API                     0x30A2
 #define HEGL_EXTENSIONS                     0x3055
 #define HEGL_WIDTH                          0x3057
@@ -281,6 +295,7 @@ typedef const char*  (*pfn_eglQueryString)(HEGLDisplay, HEGLint);
 
 struct vdp1_glctx
 {
+   int gles;
    void* egl_lib;
    void* gl_lib;
    HEGLDisplay dpy;
@@ -372,12 +387,16 @@ vdp1_glctx* vdp1_glctx_create(unsigned major, unsigned minor, char* err, size_t 
    HEGLint ctx_attribs[7];
    HEGLint pb_attribs[5];
    int surfaceless;
+   const char* want_gles;
 
    if (!(ctx = (vdp1_glctx*)calloc(1, sizeof(*ctx))))
    {
       glctx_err(err, err_size, "out of memory");
       return NULL;
    }
+
+   want_gles = getenv("MDFN_SS_VDP1_HWR_GLES");
+   ctx->gles = want_gles && atoi(want_gles);
 
    if (!glctx_egl_lib && !(glctx_egl_lib = dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL)))
       glctx_egl_lib = dlopen("libEGL.so", RTLD_NOW | RTLD_LOCAL);
@@ -441,9 +460,9 @@ vdp1_glctx* vdp1_glctx_create(unsigned major, unsigned minor, char* err, size_t 
       return NULL;
    }
 
-   if (!BindAPI(HEGL_OPENGL_API))
+   if (!BindAPI(ctx->gles ? HEGL_OPENGL_ES_API : HEGL_OPENGL_API))
    {
-      glctx_err(err, err_size, "EGL does not offer desktop OpenGL");
+      glctx_err(err, err_size, ctx->gles ? "EGL does not offer OpenGL ES" : "EGL does not offer desktop OpenGL");
       glctx_release(ctx);
       return NULL;
    }
@@ -454,7 +473,7 @@ vdp1_glctx* vdp1_glctx_create(unsigned major, unsigned minor, char* err, size_t 
    /* A config that can make a pbuffer works either way; failing that,
       any OpenGL config, provided no surface is needed. */
    cfg_attribs[0] = HEGL_RENDERABLE_TYPE;
-   cfg_attribs[1] = HEGL_OPENGL_BIT;
+   cfg_attribs[1] = ctx->gles ? HEGL_OPENGL_ES3_BIT : HEGL_OPENGL_BIT;
    cfg_attribs[2] = HEGL_SURFACE_TYPE;
    cfg_attribs[3] = HEGL_PBUFFER_BIT;
    cfg_attribs[4] = HEGL_NONE;
@@ -470,21 +489,22 @@ vdp1_glctx* vdp1_glctx_create(unsigned major, unsigned minor, char* err, size_t 
    }
    if (num_configs < 1)
    {
-      glctx_err(err, err_size, "no EGL config for desktop OpenGL");
+      glctx_err(err, err_size, ctx->gles ? "no EGL config for OpenGL ES 3" : "no EGL config for desktop OpenGL");
       glctx_release(ctx);
       return NULL;
    }
 
    ctx_attribs[0] = HEGL_CONTEXT_MAJOR_VERSION;
-   ctx_attribs[1] = (HEGLint)major;
+   ctx_attribs[1] = ctx->gles ? 3 : (HEGLint)major;
    ctx_attribs[2] = HEGL_CONTEXT_MINOR_VERSION;
-   ctx_attribs[3] = (HEGLint)minor;
-   ctx_attribs[4] = HEGL_CONTEXT_OPENGL_PROFILE_MASK;
+   ctx_attribs[3] = ctx->gles ? 0 : (HEGLint)minor;
+   ctx_attribs[4] = ctx->gles ? HEGL_NONE : HEGL_CONTEXT_OPENGL_PROFILE_MASK;	/* ES has no profiles. */
    ctx_attribs[5] = HEGL_CONTEXT_OPENGL_CORE_PROFILE_BIT;
    ctx_attribs[6] = HEGL_NONE;
    if (!(ctx->ctx = CreateContext(ctx->dpy, config, NULL, ctx_attribs)))
    {
-      glctx_err(err, err_size, "the OpenGL driver does not offer a 3.3 core profile context");
+      glctx_err(err, err_size, ctx->gles ? "the OpenGL driver does not offer an OpenGL ES 3.0 context"
+            : "the OpenGL driver does not offer a 3.3 core profile context");
       glctx_release(ctx);
       return NULL;
    }
@@ -511,6 +531,9 @@ vdp1_glctx* vdp1_glctx_create(unsigned major, unsigned minor, char* err, size_t 
       return NULL;
    }
 
+   if (ctx->gles)
+      return ctx;
+
    /* Core functions, where eglGetProcAddress doesn't hand them out. */
    if (!glctx_gl_lib && !(glctx_gl_lib = dlopen("libOpenGL.so.0", RTLD_NOW | RTLD_LOCAL)))
       glctx_gl_lib = dlopen("libGL.so.1", RTLD_NOW | RTLD_LOCAL);
@@ -520,6 +543,11 @@ vdp1_glctx* vdp1_glctx_create(unsigned major, unsigned minor, char* err, size_t 
 }
 
 #undef GLCTX_SYM
+
+int vdp1_glctx_is_gles(const vdp1_glctx* ctx)
+{
+   return ctx->gles;
+}
 
 vdp1_glproc vdp1_glctx_get_proc(vdp1_glctx* ctx, const char* name)
 {
@@ -548,6 +576,12 @@ vdp1_glctx* vdp1_glctx_create(unsigned major, unsigned minor, char* err, size_t 
    return NULL;
 }
 
+int vdp1_glctx_is_gles(const vdp1_glctx* ctx)
+{
+   (void)ctx;
+   return 0;
+}
+
 vdp1_glproc vdp1_glctx_get_proc(vdp1_glctx* ctx, const char* name)
 {
    (void)ctx;
@@ -561,3 +595,10 @@ void vdp1_glctx_destroy(vdp1_glctx* ctx)
 }
 
 #endif
+
+void vdp1_glctx_watch_background(void (*cb)(int in_background))
+{
+   (void)cb;
+}
+
+#endif	/* !TARGET_OS_IOS */

@@ -562,7 +562,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "beetle_saturn_vdp1_renderer",
       "VDP1 Renderer (Restart Required)",
       NULL,
-      "Experimental. 'OpenGL' additionally draws every VDP1 sprite and polygon on the GPU (OpenGL 3.3, in a context of the core's own) by the VDP1's own rules. At 'VDP1 Resolution' 1x the result is only compared with the software renderer pass by pass, logging the statistics, and what is displayed doesn't change; above 1x it is displayed. Everything the game can observe still comes from the software renderer. Falls back to software if OpenGL can't be brought up. Turns 'Improved Mesh Transparencies' off while active.",
+      "Experimental. 'OpenGL' additionally draws every VDP1 sprite and polygon on the GPU (OpenGL 3.3, or OpenGL ES 3.0 on iOS, in a context of the core's own) by the VDP1's own rules. At 'VDP1 Resolution' 1x the result is only compared with the software renderer pass by pass, logging the statistics, and what is displayed doesn't change; above 1x it is displayed. Everything the game can observe still comes from the software renderer. Falls back to software if OpenGL can't be brought up. Turns 'Improved Mesh Transparencies' off while active.",
       NULL,
       "video",
       {
