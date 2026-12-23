@@ -3269,21 +3269,28 @@ static void SetBackground(int in_background)
  }
 }
 
-/* The gate is closed until the app is known to be in the foreground. */
+/* The gate is closed until the app is known to be in the foreground.
+   Returns false, with nothing left behind, if there can't be one. */
 static bool GateSetup(void)
 {
  if(!GateReady)
  {
   retro_atomic_int_init(&Gate, GATE_CLOSED);
 
-  if(!retro_eventcount_init(&GateEC) || !retro_eventcount_init(&QWakeEC))
-   return false;
+  if(retro_eventcount_init(&GateEC))
+  {
+   if(retro_eventcount_init(&QWakeEC))
+   {
+    if(!(GateReady = vdp1_glctx_watch_background(SetBackground)))
+     retro_eventcount_free(&QWakeEC);
+   }
 
-  GateReady = true;
-  vdp1_glctx_watch_background(SetBackground);
+   if(!GateReady)
+    retro_eventcount_free(&GateEC);
+  }
  }
 
- return true;
+ return GateReady;
 }
 
 static void RT_ReportInit(const int status)
@@ -3463,7 +3470,7 @@ void VDP1_HWR_Init(const unsigned renderer, const unsigned scale, const bool fil
   ECInitMask |= 2;
  if(ECInitMask != 3 || !GateSetup())
  {
-  log_cb(RETRO_LOG_WARN, "VDP1 hardware renderer unavailable, using the software renderer: no eventcount\n");
+  log_cb(RETRO_LOG_WARN, "VDP1 hardware renderer unavailable, using the software renderer: no eventcount, or no way to know when the app is in the background\n");
   VDP1_HWR_Kill();
   return;
  }

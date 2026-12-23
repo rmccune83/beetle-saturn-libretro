@@ -28,6 +28,7 @@
 
 #include <stdlib.h>
 #include <dlfcn.h>
+#include <mach-o/loader.h>
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -123,21 +124,36 @@ void vdp1_glctx_destroy(vdp1_glctx* ctx)
    free(ctx);
 }
 
-void vdp1_glctx_watch_background(void (*cb)(int in_background))
+/* Makes sure that this code is there until the process ends.  Linked into
+   the app itself, it is anyway.  Otherwise the library it is in must not be
+   unloaded anymore.  Without RTLD_LOCAL, that would also make its retro_*()
+   visible to the whole app, and RetroArch refuses to load another core if
+   they are. */
+static int stay_loaded(void)
 {
    Dl_info self;
 
-   /* The observers are for good, so this library has to be too.  Without
-      RTLD_LOCAL, that would also make its retro_*() visible to the whole
-      app, and RetroArch refuses to load another core if they are. */
-   if (dladdr((const void*)vdp1_glctx_watch_background, &self))
-      dlopen(self.dli_fname, RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD | RTLD_NODELETE);
+   if (!dladdr((const void*)stay_loaded, &self))
+      return 0;
+   if (((const struct mach_header*)self.dli_fbase)->filetype == MH_EXECUTE)
+      return 1;
+   return dlopen(self.dli_fname, RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD | RTLD_NODELETE) != NULL;
+}
+
+int vdp1_glctx_watch_background(void (*cb)(int in_background))
+{
+   /* The observers are for good. */
+   if (!stay_loaded())
+      return 0;
 
    @autoreleasepool
    {
       NSNotificationCenter* const nc = [NSNotificationCenter defaultCenter];
       /* Notifications come on the main thread as well, so whichever of them
-         and this is last has it right. */
+         and this is last has it right.  An inactive app (starting, coming
+         back, behind an alert or the Control Centre) counts as being in the
+         foreground: it may use the GPU, and is told before it no longer
+         may. */
       void (^now)(void) = ^{
          cb([[UIApplication sharedApplication] applicationState] == UIApplicationStateBackground);
       };
@@ -154,4 +170,5 @@ void vdp1_glctx_watch_background(void (*cb)(int in_background))
       else
          dispatch_async(dispatch_get_main_queue(), now);
    }
+   return 1;
 }

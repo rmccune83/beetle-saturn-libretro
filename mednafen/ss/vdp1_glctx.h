@@ -68,8 +68,10 @@ void vdp1_glctx_destroy(vdp1_glctx* ctx);
    otherwise; with 1 when it enters the background, which isn't complete
    before cb returns; and with 0 whenever it has become active.  This is for
    good: cb, and what it uses, must stay valid until the process ends.
-   To be called once.  On other systems cb is called with 0 right here, and
-   never again. */
-void vdp1_glctx_watch_background(void (*cb)(int in_background));
+   On other systems cb is called with 0 right here, and never again.
+   Returns 0, with cb neither called nor kept, if it can't be promised that
+   this library stays loaded for as long as that; else 1, and it is not to be
+   called again. */
+int vdp1_glctx_watch_background(void (*cb)(int in_background));
 
 #endif

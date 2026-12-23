@@ -121,11 +121,16 @@ static void finish_move(void)
    pthread_join(main_thread, NULL);
 }
 
-void vdp1_glctx_watch_background(void (*cb)(int in_background))
+static int watching_fails;
+
+int vdp1_glctx_watch_background(void (*cb)(int in_background))
 {
+   if (watching_fails)
+      return 0;
    SET(callback, cb);
    if (cb)
       cb(GET(app_background));
+   return 1;
 }
 
 /*
@@ -476,6 +481,26 @@ static void test_failure(void)
    unload();
 }
 
+/* Nobody would tell the renderer to stop, so it must not start. */
+static void test_not_watching(void)
+{
+   watching_fails = 1;
+   load();
+   check(!VDP1_HWR_Active, "active without knowing about the background");
+   check(VDP1_HWR_OutScale() == 1, "enlarged picture without the renderer");
+   check(!contexts_made, "a context made");
+   unload();
+   watching_fails = 0;
+   load();
+   check(displays(), "nothing displayed once it can be known");
+   start_move();
+   finish_move();
+   check(!GET(contexts), "a context is left in the background");
+   app_move(0);
+   check(displays_again(), "nothing displayed in the foreground");
+   unload();
+}
+
 /* No particular moment, but many of them; for ThreadSanitizer. */
 static int stop;
 static void* move_about(void* unused)
@@ -527,6 +552,7 @@ static const struct { const char* name; void (*run)(void); } tests[] =
    { "unloading overtakes the main thread",        test_unload_overtakes },
    { "unloading in the background, repeatedly",    test_unload_in_background },
    { "no context to be had",                       test_failure },
+   { "no way to know about the background",        test_not_watching },
    { "to the background and back at any time",     test_any_time }
 };
 

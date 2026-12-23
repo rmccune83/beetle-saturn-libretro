@@ -596,9 +596,10 @@ void vdp1_glctx_destroy(vdp1_glctx* ctx)
 
 #endif
 
-void vdp1_glctx_watch_background(void (*cb)(int in_background))
+int vdp1_glctx_watch_background(void (*cb)(int in_background))
 {
    cb(0);
+   return 1;
 }
 
 #endif	/* !TARGET_OS_IOS */
