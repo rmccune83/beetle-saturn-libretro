@@ -109,6 +109,11 @@ void vdp1_glctx_destroy(vdp1_glctx* ctx)
    {
       if (ctx->eagl)
       {
+         void (*finish)(void);
+
+         *(void**)&finish = dlsym(ctx->gl_lib, "glFinish");
+         if (finish && [EAGLContext currentContext] == ctx->eagl)
+            finish();
          [EAGLContext setCurrentContext:nil];
          [ctx->eagl release];
       }
@@ -120,29 +125,31 @@ void vdp1_glctx_destroy(vdp1_glctx* ctx)
 
 void vdp1_glctx_watch_background(void (*cb)(int in_background))
 {
-   static id observers[2];
+   Dl_info self;
+
+   /* The observers are for good, so this library has to be too. */
+   if (dladdr((const void*)vdp1_glctx_watch_background, &self))
+      dlopen(self.dli_fname, RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE);
 
    @autoreleasepool
    {
       NSNotificationCenter* const nc = [NSNotificationCenter defaultCenter];
-      int i;
-
-      for (i = 0; i < 2; i++)
-      {
-         if (observers[i])
-            [nc removeObserver:observers[i]];
-         [observers[i] release];
-         observers[i] = nil;
-      }
-
-      if (!cb)
-         return;
+      /* Notifications come on the main thread as well, so whichever of them
+         and this is last has it right. */
+      void (^now)(void) = ^{
+         cb([[UIApplication sharedApplication] applicationState] == UIApplicationStateBackground);
+      };
 
       /* No queue: called on the posting thread (the main one), before the
          post returns. */
-      observers[0] = [[nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil
-            usingBlock:^(NSNotification* n) { (void)n; cb(1); }] retain];
-      observers[1] = [[nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil
-            usingBlock:^(NSNotification* n) { (void)n; cb(0); }] retain];
+      [nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil
+            usingBlock:^(NSNotification* n) { (void)n; cb(1); }];
+      [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil
+            usingBlock:^(NSNotification* n) { (void)n; cb(0); }];
+
+      if ([NSThread isMainThread])
+         now();
+      else
+         dispatch_async(dispatch_get_main_queue(), now);
    }
 }

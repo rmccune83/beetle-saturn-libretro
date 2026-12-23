@@ -62,10 +62,26 @@
  * for is dropped; above it, the emulation thread waits for room, since
  * what is drawn is displayed.
  *
- * In the background (iOS), nothing may be sent to the GPU.  On the way
- * there, the main thread waits until the render thread has finished what it
- * was handed and parked; until the app is back, no passes are recorded, and
- * sprites are displayed at the original size.
+ * In the background (iOS), nothing may be sent to the GPU.  The render
+ * thread therefore only has a GL context while it holds the GPU gate:
+ *
+ *            foreground, gate entered, context made
+ *   no context ------------------------------------> context
+ *              <------------------------------------
+ *         background or unload: context destroyed, gate left
+ *
+ * On the way to the background, the main thread closes the gate and waits
+ * until the render thread has left it.  That covers making and destroying
+ * the context as much as drawing, and a game loaded in the background gets
+ * its context once the app is in the foreground.  Nothing on the GPU
+ * outlives a stay in the background, so there is nothing to clean up later.
+ *
+ * Each context has a number, and each slot that of the context it was
+ * recorded for.  The render thread goes on emptying the ring without a
+ * context, but only draws the slots meant for the one it has; for the rest
+ * it reports output copies as done without making them.  So no thread ever
+ * waits for the app to come back, whatever was published when; sprites are
+ * displayed at the original size until the game has drawn them again.
  */
 
 #include <stdlib.h>
@@ -151,7 +167,7 @@ enum
    thread can report them without anything shared. */
 enum
 {
- EC_SKIPPED = 0,	/* Passes not handed over: aborted, CPU writes, app sent to the background. */
+ EC_SKIPPED = 0,	/* Passes not handed over: aborted, CPU writes. */
  EC_DROPPED,		/* Passes dropped because the render thread was behind. */
  EC_FB_MODE,		/* Software copies: framebuffer mode, */
  EC_SYSCLIP,		/* ...system clip, */
@@ -233,21 +249,35 @@ static unsigned PresentRowWords = 352;
  * parking.
  */
 static uint16_t* SlotMem;			/* HWR_QSLOTS * HWR_SLOT_WORDS */
-static size_t SlotLen[HWR_QSLOTS];		/* Written before the slot is published. */
+static size_t SlotLen[HWR_QSLOTS];		/* These three are written before the slot is published. */
+static int SlotContext[HWR_QSLOTS];		/* Number of the context it was recorded for. */
+static uint32_t SlotPresent[HWR_QSLOTS];	/* Sequence number of the output copy it asks for; 0 if none. */
 static retro_atomic_int_t QPush;		/* Emulation thread: slots published. */
 static retro_atomic_int_t QPop;			/* Render thread: slots finished with (free again). */
 static retro_atomic_int_t RTExitReq;		/* Emulation thread: 1 when the render thread is to exit. */
-static retro_atomic_int_t RTInitStatus;		/* Render thread: 1 up and running, -1 failed. */
+static retro_atomic_int_t RTInitStatus;		/* Render thread: RTI_*. */
 static retro_atomic_int_t PresentProgress;	/* Render thread: sequence number * 16 + bands of it copied. */
-static retro_eventcount_t QWakeEC;		/* Work, or the exit request, for the render thread. */
 static retro_eventcount_t QSpaceEC;		/* A slot came free. */
 static retro_eventcount_t PresentEC;		/* Output copy progress, and the render thread's init status. */
-static unsigned ECInitMask;	/* Which of the four eventcounts are initialized. */
+static unsigned ECInitMask;	/* Which of the two eventcounts are initialized. */
 static sthread_t* RThread;
 static char RTInfo[256];			/* Render thread: GL renderer string, or why init failed. */
-static retro_atomic_int_t SuspendReq;		/* Main thread: counts moves to the background and back; odd while there. */
-static retro_atomic_int_t SuspendAck;		/* Render thread: the SuspendReq it has complied with. */
-static retro_eventcount_t SuspendEC;		/* SuspendAck, for the main thread. */
+static retro_atomic_int_t ContextNum;		/* Render thread: number of the context there is; 0 if none. */
+
+enum { RTI_UP = 1, RTI_WAITING /* for the foreground */, RTI_FAILED };
+
+/*
+ * The GPU gate, and what else SetBackground() uses.  Set up by the first
+ * VDP1_HWR_Init() and there until the process ends, whatever becomes of
+ * renderers and render threads: the main thread may be in SetBackground()
+ * at any time.
+ */
+#define GATE_CLOSED 1	/* Main thread: in the background, or not known yet. */
+#define GATE_HELD   2	/* Render thread: may use the GPU, or is backing out. */
+static retro_atomic_int_t Gate;			/* Sum of the two. */
+static retro_eventcount_t GateEC;		/* The gate was left; for the main thread. */
+static retro_eventcount_t QWakeEC;		/* Work, the exit request, or the gate having opened or closed, for the render thread. */
+static bool GateReady;				/* Emulation thread */
 
 #define PresentBands 8
 #define PresentBandLines (FBH / PresentBands)
@@ -259,6 +289,8 @@ static uint32_t PresentBufSeq[2];	/* Render thread writes, before publishing Pre
  * Emulation thread state.
  */
 static uint32_t ProdPush;	/* Slots published. */
+static int CurContext;		/* Number of the context being recorded for. */
+static uint32_t CurPresent;	/* For SlotPresent of the slot being filled. */
 static bool CurOpen;		/* Slot ProdPush % HWR_QSLOTS is ours, and being filled. */
 static uint16_t* CurBuf;
 static size_t CurLen;
@@ -510,9 +542,19 @@ static unsigned ComputeVerts(const uint16_t* cmd, const int32_t lx, const int32_
  *
  */
 
-static INLINE bool Suspended(void)
+/* Not in the middle of a pass: records for the context there is from here
+   on.  Returns false if there is none.  A new one has nothing in it yet. */
+static bool SyncContext(void)
 {
- return retro_atomic_load_acquire_int(&SuspendReq) & 1;
+ const int num = retro_atomic_load_acquire_int(&ContextNum);
+
+ if(num && num != CurContext)
+ {
+  VDP1_HWR_Invalidate();
+  CurContext = num;
+ }
+
+ return num != 0;
 }
 
 /* Takes the next slot for filling.  At scale 1 a full ring means the pass
@@ -550,6 +592,9 @@ static bool AcquireSlot(void)
 static void PublishSlot(size_t len)
 {
  SlotLen[ProdPush % HWR_QSLOTS] = len;
+ SlotContext[ProdPush % HWR_QSLOTS] = CurContext;
+ SlotPresent[ProdPush % HWR_QSLOTS] = CurPresent;
+ CurPresent = 0;
  ProdPush++;
  retro_atomic_store_release_int(&QPush, (int)ProdPush);
  retro_eventcount_notify(&QWakeEC);
@@ -567,12 +612,6 @@ static bool HandOver(void)
  const size_t keep_from = (OpenPrimOffs != NO_OPEN_PRIM) ? OpenPrimOffs : CurLen;
  const size_t carry = CurLen - keep_from;
  const uint16_t* const carry_src = CurBuf + keep_from;
-
- if(Suspended())
- {
-  PassValid = false;
-  return false;
- }
 
  PublishSlot(keep_from);
 
@@ -879,7 +918,7 @@ void VDP1_HWR_PassBegin(void)
  PassFallbacks = 0;
  Pending.valid = false;
 
- if(Suspended())
+ if(!SyncContext())
   return;
 
  /* An earlier pass that was given up keeps its slot, unpublished. */
@@ -1038,7 +1077,10 @@ void VDP1_HWR_FrameStart(void)
   NewEpoch[(VDP1_FBDrawWhichPtr == VDP1_FB[1])] = true;
  }
 
- if(Scale <= 1 || Suspended())
+ if(Scale <= 1)
+  return;
+
+ if(PassValid ? (retro_atomic_load_acquire_int(&ContextNum) != CurContext) : !SyncContext())
   return;
 
  disp = (VDP1_FBDrawWhichPtr == VDP1_FB[1]) ? 0 : 1;
@@ -1084,6 +1126,7 @@ void VDP1_HWR_FrameStart(void)
   else if(b)
    memcpy(b, rec, sizeof(rec));
 
+  CurPresent = b ? PresentSeqCounter : 0;
   if(!b || !HandOver())
   {
    LastPresent.valid = false;
@@ -1100,6 +1143,7 @@ void VDP1_HWR_FrameStart(void)
 
   /* A slot left over from a pass that was given up holds nothing wanted. */
   memcpy(CurBuf, rec, sizeof(rec));
+  CurPresent = PresentSeqCounter;
   PublishSlot(4);
  }
 
@@ -1164,7 +1208,7 @@ void VDP1_HWR_PassEnd(const bool aborted)
  Pending.valid = false;
  OpenPrimOffs = NO_OPEN_PRIM;
 
- if(aborted || PassDirty || Suspended())
+ if(aborted || PassDirty)
  {
   /* Keep the slot for the next pass; pieces already handed over are
      harmless, as nothing vouches for them. */
@@ -1839,9 +1883,7 @@ static bool RT_InitGL(void)
  return true;
 }
 
-/* abandon: the GPU can't be used anymore; leave the context and everything
-   in it to the process' end. */
-static void RT_KillGL(const bool abandon)
+static void RT_KillGL(void)
 {
  unsigned i;
 
@@ -1850,7 +1892,7 @@ static void RT_KillGL(const bool abandon)
 
  /* Functions are only loaded if all of them were found; a partial load
     leaves some NULL, and nothing below is called through one. */
- if(!abandon && glDeleteProgram && glDeleteBuffers && glDeleteVertexArrays && glDeleteFramebuffers && glDeleteTextures)
+ if(glDeleteProgram && glDeleteBuffers && glDeleteVertexArrays && glDeleteFramebuffers && glDeleteTextures)
  {
   if(GLTriProg) glDeleteProgram(GLTriProg);
   if(GLTriVBO) glDeleteBuffers(1, &GLTriVBO);
@@ -1891,8 +1933,7 @@ static void RT_KillGL(const bool abandon)
  GLUpProg = GLUpTex = 0;
  GLProg = GLVBO = GLVAO = GLFBO = GLTex = GLBgTex = GLVRAMTex = GLCLUTTex = 0;
 
- if(!abandon)
-  vdp1_glctx_destroy(GLCtx);
+ vdp1_glctx_destroy(GLCtx);
  GLCtx = NULL;
 }
 
@@ -3186,30 +3227,141 @@ static void RT_RenderPass(const uint16_t* p, const size_t len)
  }
 }
 
+/* Render thread: done with the GPU. */
+static void GateLeave(void)
+{
+ retro_atomic_fetch_add_seq_cst_int(&Gate, -GATE_HELD);
+ retro_eventcount_notify(&GateEC);
+}
+
+/* Render thread: enters the GPU gate, unless it's closed. */
+static bool GateEnter(void)
+{
+ if(!(retro_atomic_fetch_add_seq_cst_int(&Gate, GATE_HELD) & GATE_CLOSED))
+  return true;
+
+ GateLeave();
+ return false;
+}
+
+/*
+ * Main thread: the app is in the background, or in the foreground; may well
+ * be what it was already.  In the background, returns once the render
+ * thread, if there is one, is done with the GPU.  The render thread never
+ * waits for another thread while it holds the gate.
+ */
+static void SetBackground(int in_background)
+{
+ if((retro_atomic_load_acquire_int(&Gate) & GATE_CLOSED) != (in_background ? GATE_CLOSED : 0))
+ {
+  retro_atomic_fetch_add_seq_cst_int(&Gate, in_background ? GATE_CLOSED : -GATE_CLOSED);
+  retro_eventcount_notify(&QWakeEC);
+ }
+
+ while(in_background && (retro_atomic_load_acquire_int(&Gate) & GATE_HELD))
+ {
+  const int key = retro_eventcount_prepare_wait(&GateEC);
+
+  if(retro_atomic_load_acquire_int(&Gate) & GATE_HELD)
+   retro_eventcount_commit_wait(&GateEC, key);
+  else
+   retro_eventcount_cancel_wait(&GateEC);
+ }
+}
+
+/* The gate is closed until the app is known to be in the foreground. */
+static bool GateSetup(void)
+{
+ if(!GateReady)
+ {
+  retro_atomic_int_init(&Gate, GATE_CLOSED);
+
+  if(!retro_eventcount_init(&GateEC) || !retro_eventcount_init(&QWakeEC))
+   return false;
+
+  GateReady = true;
+  vdp1_glctx_watch_background(SetBackground);
+ }
+
+ return true;
+}
+
+static void RT_ReportInit(const int status)
+{
+ if(!retro_atomic_load_acquire_int(&RTInitStatus))
+ {
+  retro_atomic_store_release_int(&RTInitStatus, status);
+  retro_eventcount_notify(&PresentEC);
+ }
+}
+
+/* Makes a context, with the gate entered.  Returns false, and leaves the
+   gate, if that fails. */
+static bool RT_StartGL(void)
+{
+ RT_InPass = false;
+ InstCount = 0;
+ TriCount = 0;
+ memset(FBPrims, 0, sizeof(FBPrims));
+ memset(CurCLUT, 0, sizeof(CurCLUT));
+ memset(&RMW, 0, sizeof(RMW));
+
+ if(RT_InitGL())
+ {
+  log_cb(RETRO_LOG_INFO, "VDP1 hardware renderer: OpenGL (%s)\n", RTInfo);
+  return true;
+ }
+
+ RT_KillGL();
+ GateLeave();
+ log_cb(RETRO_LOG_WARN, "VDP1 hardware renderer unavailable, using the software renderer: %s\n", RTInfo);
+ return false;
+}
+
+static void RT_StopGL(void)
+{
+ retro_atomic_store_release_int(&ContextNum, 0);
+ RT_KillGL();
+ GateLeave();
+}
+
 static void RThreadEntry(void* data)
 {
  uint32_t cons = 0;
- int ack = 0;	/* SuspendAck; odd while suspended. */
- const bool ok = RT_InitGL();
+ int contexts = 0;	/* Contexts made so far; the last one's number. */
+ bool up = false;	/* There is a context, and the gate is held. */
+ bool failed = false;
 
  (void)data;
 
- if(!ok)
-  RT_KillGL(false);
-
- retro_atomic_store_release_int(&RTInitStatus, ok ? 1 : -1);
- retro_eventcount_notify(&PresentEC);
-
- if(!ok)
-  return;
-
  for(;;)
  {
-  if(!(ack & 1) && (uint32_t)retro_atomic_load_acquire_int(&QPush) != cons)
+  const bool closed = retro_atomic_load_acquire_int(&Gate) & GATE_CLOSED;
+
+  if(up && closed)
+  {
+   RT_StopGL();
+   up = false;
+   log_cb(RETRO_LOG_INFO, "VDP1 hardware renderer: stopped while the app is in the background.\n");
+  }
+  else if(!up && !failed && !closed && GateEnter())
+  {
+   if((up = RT_StartGL()))
+    retro_atomic_store_release_int(&ContextNum, ++contexts);
+   failed = !up;
+   RT_ReportInit(up ? RTI_UP : RTI_FAILED);
+  }
+  else if(!up && !failed)
+   RT_ReportInit(RTI_WAITING);
+
+  if((uint32_t)retro_atomic_load_acquire_int(&QPush) != cons)
   {
    const unsigned slot = cons % HWR_QSLOTS;
 
-   RT_RenderPass(SlotMem + (size_t)slot * HWR_SLOT_WORDS, SlotLen[slot]);
+   if(up && SlotContext[slot] == contexts)
+    RT_RenderPass(SlotMem + (size_t)slot * HWR_SLOT_WORDS, SlotLen[slot]);
+   else if(SlotPresent[slot])	/* PresentBufSeq tells that nothing was copied. */
+    RT_PublishPresent(SlotPresent[slot], PresentBands);
 
    cons++;
    retro_atomic_store_release_int(&QPop, (int)cons);
@@ -3217,59 +3369,23 @@ static void RThreadEntry(void* data)
    continue;
   }
 
-  if(retro_atomic_load_acquire_int(&SuspendReq) != ack)
-  {
-   const int req = retro_atomic_load_acquire_int(&SuspendReq);
-
-   if((req & 1) && !(ack & 1))
-    glFinish();
-
-   ack = req;
-   retro_atomic_store_release_int(&SuspendAck, ack);
-   retro_eventcount_notify(&SuspendEC);
-   continue;
-  }
-
-  /* Only once everything handed over has been done (or can't be). */
+  /* Only once everything handed over has been done. */
   if(retro_atomic_load_acquire_int(&RTExitReq))
    break;
 
   {
    const int key = retro_eventcount_prepare_wait(&QWakeEC);
+   const bool closed_now = retro_atomic_load_acquire_int(&Gate) & GATE_CLOSED;
 
-   if(((ack & 1) || (uint32_t)retro_atomic_load_acquire_int(&QPush) == cons) && retro_atomic_load_acquire_int(&SuspendReq) == ack && !retro_atomic_load_acquire_int(&RTExitReq))
+   if((uint32_t)retro_atomic_load_acquire_int(&QPush) == cons && !retro_atomic_load_acquire_int(&RTExitReq) && (failed || up != closed_now))
     retro_eventcount_commit_wait(&QWakeEC, key);
    else
     retro_eventcount_cancel_wait(&QWakeEC);
   }
  }
 
- RT_KillGL(ack & 1);
-}
-
-/*
- * Main thread: the app has entered the background, or left it (or was never
- * there).  On entering, returns once the render thread is done with the GPU.
- */
-static void SetBackground(int in_background)
-{
- const int req = retro_atomic_load_acquire_int(&SuspendReq);
-
- if((req & 1) == in_background)
-  return;
-
- retro_atomic_store_release_int(&SuspendReq, (int)((unsigned)req + 1));
- retro_eventcount_notify(&QWakeEC);
-
- while(in_background && retro_atomic_load_acquire_int(&SuspendAck) != (int)((unsigned)req + 1))
- {
-  const int key = retro_eventcount_prepare_wait(&SuspendEC);
-
-  if(retro_atomic_load_acquire_int(&SuspendAck) != (int)((unsigned)req + 1))
-   retro_eventcount_commit_wait(&SuspendEC, key);
-  else
-   retro_eventcount_cancel_wait(&SuspendEC);
- }
+ if(up)
+  RT_StopGL();
 }
 
 /*
@@ -3309,12 +3425,8 @@ void VDP1_HWR_Init(const unsigned renderer, const unsigned scale, const bool fil
  memset(EmuCounters, 0, sizeof(EmuCounters));
  memset(&Stats, 0, sizeof(Stats));
  PassesSinceReport = 0;
- RT_InPass = false;
- InstCount = 0;
- TriCount = 0;
- memset(FBPrims, 0, sizeof(FBPrims));
- memset(CurCLUT, 0, sizeof(CurCLUT));
- memset(&RMW, 0, sizeof(RMW));
+ CurContext = 0;
+ CurPresent = 0;
 
  LastEndValid[0] = LastEndValid[1] = false;
  LastEndGen[0] = LastEndGen[1] = 0;
@@ -3330,8 +3442,7 @@ void VDP1_HWR_Init(const unsigned renderer, const unsigned scale, const bool fil
  retro_atomic_int_init(&RTExitReq, 0);
  retro_atomic_int_init(&RTInitStatus, 0);
  retro_atomic_int_init(&PresentProgress, 0);
- retro_atomic_int_init(&SuspendReq, 0);
- retro_atomic_int_init(&SuspendAck, 0);
+ retro_atomic_int_init(&ContextNum, 0);
 
  /* Everything the renderer needs during play, allocated now. */
  SlotMem = (uint16_t*)malloc((size_t)HWR_QSLOTS * HWR_SLOT_WORDS * sizeof(uint16_t));
@@ -3346,15 +3457,11 @@ void VDP1_HWR_Init(const unsigned renderer, const unsigned scale, const bool fil
  }
 
  ECInitMask = 0;
- if(retro_eventcount_init(&QWakeEC))
-  ECInitMask |= 1;
  if(retro_eventcount_init(&QSpaceEC))
-  ECInitMask |= 2;
+  ECInitMask |= 1;
  if(retro_eventcount_init(&PresentEC))
-  ECInitMask |= 4;
- if(retro_eventcount_init(&SuspendEC))
-  ECInitMask |= 8;
- if(ECInitMask != 15)
+  ECInitMask |= 2;
+ if(ECInitMask != 3 || !GateSetup())
  {
   log_cb(RETRO_LOG_WARN, "VDP1 hardware renderer unavailable, using the software renderer: no eventcount\n");
   VDP1_HWR_Kill();
@@ -3379,14 +3486,15 @@ void VDP1_HWR_Init(const unsigned renderer, const unsigned scale, const bool fil
    retro_eventcount_cancel_wait(&PresentEC);
  }
 
- if(retro_atomic_load_acquire_int(&RTInitStatus) < 0)
+ /* (The render thread has logged how it went.) */
+ if(retro_atomic_load_acquire_int(&RTInitStatus) == RTI_FAILED)
  {
-  log_cb(RETRO_LOG_WARN, "VDP1 hardware renderer unavailable, using the software renderer: %s\n", RTInfo);
   VDP1_HWR_Kill();
   return;
  }
 
- log_cb(RETRO_LOG_INFO, "VDP1 hardware renderer: OpenGL (%s)\n", RTInfo);
+ if(retro_atomic_load_acquire_int(&RTInitStatus) == RTI_WAITING)
+  log_cb(RETRO_LOG_INFO, "VDP1 hardware renderer: starts when the app is in the foreground.\n");
  if(Scale > 1)
   log_cb(RETRO_LOG_INFO, " Drawing at %ux for display%s%s%s.\n", Scale, FillGaps ? ", filling gaps" : "", Triangles ? ", triangles" : "", MeshBlend ? ", mesh blended" : "");
  else
@@ -3394,7 +3502,6 @@ void VDP1_HWR_Init(const unsigned renderer, const unsigned scale, const bool fil
  if(ForceModes)
   log_cb(RETRO_LOG_WARN, " MDFN_SS_VDP1_HWR_FORCEMODES is set: drawing commands are being altered for testing; the game will not look right.\n");
 
- vdp1_glctx_watch_background(SetBackground);
  VDP1_HWR_Active = true;
 }
 
@@ -3404,7 +3511,6 @@ void VDP1_HWR_Kill(void)
  unsigned i;
 
  VDP1_HWR_Active = false;
- vdp1_glctx_watch_background(NULL);
 
  if(RThread)
  {
@@ -3419,13 +3525,9 @@ void VDP1_HWR_Kill(void)
   PrintStats();
 
  if(ECInitMask & 1)
-  retro_eventcount_free(&QWakeEC);
- if(ECInitMask & 2)
   retro_eventcount_free(&QSpaceEC);
- if(ECInitMask & 4)
+ if(ECInitMask & 2)
   retro_eventcount_free(&PresentEC);
- if(ECInitMask & 8)
-  retro_eventcount_free(&SuspendEC);
  ECInitMask = 0;
 
  free(SlotMem);

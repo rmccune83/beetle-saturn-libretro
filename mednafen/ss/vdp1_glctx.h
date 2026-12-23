@@ -58,14 +58,18 @@ int vdp1_glctx_is_gles(const vdp1_glctx* ctx);
    context must be current on the calling thread. */
 vdp1_glproc vdp1_glctx_get_proc(vdp1_glctx* ctx, const char* name);
 
-/* Releases the context from the calling thread and destroys it. */
+/* Releases the context from the calling thread and destroys it.  On iOS, the
+   GPU has finished with everything sent to it by the time this returns. */
 void vdp1_glctx_destroy(vdp1_glctx* ctx);
 
-/* iOS kills an app that uses the GPU in the background.  Has cb called with
-   1 when the app enters the background, which isn't complete before cb
-   returns, and with 0 whenever the app has become active (which needn't
-   have been in the background before); NULL stops that.  To be called on
-   the main thread, as cb is.  Does nothing on other systems. */
+/* iOS kills an app that uses the GPU in the background.  Has cb called on
+   the main thread with whether the app is in the background: with how it is
+   now, before this returns if this is the main thread, soon afterwards
+   otherwise; with 1 when it enters the background, which isn't complete
+   before cb returns; and with 0 whenever it has become active.  This is for
+   good: cb, and what it uses, must stay valid until the process ends.
+   To be called once.  On other systems cb is called with 0 right here, and
+   never again. */
 void vdp1_glctx_watch_background(void (*cb)(int in_background));
 
 #endif
