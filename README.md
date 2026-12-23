@@ -145,6 +145,10 @@ Build on the machine you will run the core on.
 - `sh tools/deinterlacer_test.sh`: the deinterlacer, needs no game.
 - `VDP1_HWR_SYSDIR=<folder with the BIOS> sh tools/vdp1_hwr_test.sh 3000`: the renderer against software, on the HW core. Takes minutes. Check 8 also needs an interlaced game, through `VDP1_HWR_INTERLACED_GAME`. With `MDFN_SS_VDP1_HWR_GLES=1` it runs on OpenGL ES 3.0, the way iOS does.
 - `sh tools/vdp1_hwr_lifecycle_test.sh`: the renderer when the app goes to the background at the worst moments, as on iOS, and its OpenGL ES 3.0 shaders. Needs no GPU, game or BIOS.
+- On an iOS device, by hand, with logging to a file at level *Info*:
+  1. *VDP1 Renderer* OpenGL at 1x: play a few minutes, close the content. The log must have `VDP1 hardware renderer: OpenGL (Apple ... GPU ...)` and end in `mismatched pixels=0`.
+  2. At 2x or more: leave the app while playing and come back, several times; once also right after choosing a game, and once right after closing it. The app must still be there, and sprites must be enlarged again soon after coming back.
+  3. Close the content, open a game with another core, then one with this core again.
 - `sh tools/batocera/install_test.sh`: the Batocera installer and updater, against a fake Batocera root.
 - `tools/headless_runner.c` is a small frontend for running games without a window. Its options are listed at the top of the file.
 

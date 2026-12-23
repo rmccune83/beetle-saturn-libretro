@@ -127,9 +127,11 @@ void vdp1_glctx_watch_background(void (*cb)(int in_background))
 {
    Dl_info self;
 
-   /* The observers are for good, so this library has to be too. */
+   /* The observers are for good, so this library has to be too.  Without
+      RTLD_LOCAL, that would also make its retro_*() visible to the whole
+      app, and RetroArch refuses to load another core if they are. */
    if (dladdr((const void*)vdp1_glctx_watch_background, &self))
-      dlopen(self.dli_fname, RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE);
+      dlopen(self.dli_fname, RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD | RTLD_NODELETE);
 
    @autoreleasepool
    {
