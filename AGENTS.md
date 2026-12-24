@@ -52,7 +52,10 @@ ever edited in this core.
 
 - `python3 tools/check_lockfree.py` - builds the core and runs the CD
   reader thread checks and the CHD/ZIP I/O checks with every codec,
-  local and mapped, with short frontend reads.
+  local and mapped, with short frontend reads. It also runs
+  tools/renderer_thread_test.c twice, the second time as the GPU
+  renderer's build with several VDP2 rendering threads: any change to
+  how vdp2_render.c hands lines to its threads runs it.
 - `sh tools/mapped_readahead_test.sh` - the mapped read-ahead.
 - `sh tools/save_writer_test.sh` - the save writer.
 - `sh tools/calendar_rtc_test.sh` - the calendar RTC start time.
@@ -90,3 +93,16 @@ ever edited in this core.
   event list, the run loops, a DMA unit's handler, the sound event or the
   SCSP's per-sample loop, or the SH-2 data cache or its read handlers
   runs it.
+- `sh tools/vdp1_hwr_test.sh [FRAMES]` - the OpenGL VDP1 renderer on
+  the `HAVE_VDP1_HWR=1` core: machine state identical to the software
+  renderer at every scale, no mismatched pixel at 1x, and the options for
+  gaps, triangles, meshes, the sprite filter, sub-pixel corners and VDP2
+  threads. Needs a BIOS (`VDP1_HWR_SYSDIR`) and OpenGL 3.3; check 8 also
+  an interlaced game (`VDP1_HWR_INTERLACED_GAME`). Any change to
+  vdp1_hwr.c, its shaders, subpix.inc or DrawLineWide() runs it.
+- `python3 tools/vdp2_rot_test.py [SETUPS [FIRST]]` - rotation layers at
+  output resolution, on the `HAVE_VDP1_HWR=1` core, needing no BIOS or
+  content: a BIOS made by the script shows random VDP2 setups, and the
+  enlarged picture must agree with the software one and be the same with
+  one thread and several. Any change to vdp2_rot_hires.inc, or to the
+  rotation layers or the mix in vdp2_render.c, runs it.

@@ -637,7 +637,12 @@ static INLINE void SH7095_DMA_DoTransfer(SH7095* z, unsigned ch)
 	 if(sci_enabled && (dar & 0xFFFFFFF8) == 0xFFFFFE00 && (dar & 7) < 6)
 	  SH7095_SCI_DMAWrite(z, dar & 7, buffer);
 	 else
+	 {
 	  SH7095_BSC_BusWrite_u8(z, dar & 0x07FFFFFF, buffer, false, &z->DMA_Timestamp);
+
+	  if(MDFN_UNLIKELY(SUBPIX_Active))
+	   SUBPIX_DMACopy(sar, dar, 1);
+	 }
 
 	 sar += ainc[0][sm];
  	 dar += ainc[0][dm];
@@ -651,6 +656,9 @@ static INLINE void SH7095_DMA_DoTransfer(SH7095* z, unsigned ch)
 
 	 buffer = SH7095_BSC_BusRead_u16(z, sar & 0x07FFFFFE, false, &z->DMA_Timestamp);
 	 SH7095_BSC_BusWrite_u16(z, dar & 0x07FFFFFE, buffer, false, &z->DMA_Timestamp);
+
+	 if(MDFN_UNLIKELY(SUBPIX_Active))
+	  SUBPIX_DMACopy(sar, dar, 2);
 
 	 if(MDFN_UNLIKELY((sar | dar) & 0x1))
 	 {
@@ -672,6 +680,9 @@ static INLINE void SH7095_DMA_DoTransfer(SH7095* z, unsigned ch)
 
 	 buffer = SH7095_BSC_BusRead_u32(z, sar & 0x07FFFFFC, false, &z->DMA_Timestamp);
 	 SH7095_BSC_BusWrite_u32(z, dar & 0x07FFFFFC, buffer, false, &z->DMA_Timestamp);
+
+	 if(MDFN_UNLIKELY(SUBPIX_Active))
+	  SUBPIX_DMACopy(sar, dar, 4);
 
 	 if(MDFN_UNLIKELY((sar | dar) & 0x3))
 	 {
@@ -709,6 +720,10 @@ static INLINE void SH7095_DMA_DoTransfer(SH7095* z, unsigned ch)
 	 for(unsigned i = 0; i < 4; i++)
 	 {
 	  SH7095_BSC_BusWrite_u32(z, dar & 0x07FFFFFC, buffer[i], false, &z->DMA_Timestamp);
+
+	  if(MDFN_UNLIKELY(SUBPIX_Active))
+	   SUBPIX_DMACopy(sar - 0x10 + (i << 2), dar, 4);
+
 	  dar += ainc[2][dm];
 	  tcr = (tcr - 1) & 0xFFFFFF;
 	  if(MDFN_UNLIKELY(!tcr))

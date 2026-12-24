@@ -567,9 +567,17 @@ static INLINE int32_t AddHCounter(const sscpu_timestamp_t event_timestamp, int32
 
        r->KAstAccum = rp->KAstAccum;
        r->DKAx = rp->DKAx;
+#ifdef HAVE_VDP1_HWR
+       r->dXspL = ((int64_t)rp->RotMatrix[0] * rp->DXst + (int64_t)rp->RotMatrix[1] * rp->DYst) >> 10;
+       r->dYspL = ((int64_t)rp->RotMatrix[3] * rp->DXst + (int64_t)rp->RotMatrix[4] * rp->DYst) >> 10;
+       r->DKAst = rp->DKAst;
+#endif
       }
      }
     }
+#ifdef HAVE_VDP1_HWR
+    lib->rv_valid = (BGON & 0x30) != 0;
+#endif
     lib->vdp1_hires8 = VDP1_GetLine(VCounter, lib->vdp1_line, lib->vdp1_mesh_line, lib->vdp1_line_alt, lib->vdp1_mesh_line_alt, &lib->vdp1_alt_valid, (HRes & 1) ? 352 : 320, (int32_t)RotParams[0].XstAccum >> 1, (int32_t)RotParams[0].YstAccum >> 1, (int32_t)RotParams[0].DX >> 1, (int32_t)RotParams[0].DY >> 1); // Always call, has side effects.
     lib->vdp1_alt_hires8 = lib->vdp1_hires8;
     lib->vdp1_wide_seq = MDFN_UNLIKELY(VDP1_HWR_Active) ? VDP1_HWR_DisplaySeq() : 0;
@@ -1005,9 +1013,9 @@ bool VDP2_Init(const bool IsPAL, const uint64_t affinity)
  return VDP2REND_Init(IsPAL, affinity);
 }
 
-void VDP2_SetGetVideoParams(struct MDFNGI* gi, const bool caspect, const int sls, const int sle, const bool show_h_overscan, const bool dohblend)
+void VDP2_SetGetVideoParams(struct MDFNGI* gi, const bool caspect, const int sls, const int sle, const bool show_h_overscan, const bool dohblend, const bool rotation_hires, const unsigned threads)
 {
- VDP2REND_SetGetVideoParams(gi, caspect, sls, sle, show_h_overscan, dohblend);
+ VDP2REND_SetGetVideoParams(gi, caspect, sls, sle, show_h_overscan, dohblend, rotation_hires, threads);
 }
 
 void VDP2_Kill(void)
@@ -1107,6 +1115,22 @@ void VDP2_SetDeinterlaceMode(unsigned mode)
  UpdateVDP1AltFieldCapture();
  VDP2REND_SetDeinterlaceMode(mode);
 }
+
+#ifdef HAVE_VDP1_HWR
+void VDP2_GetSpriteColorState(struct VDP2_SpriteColorState* s)
+{
+ unsigned i;
+
+ memcpy(s->cram, CRAM, sizeof(s->cram));
+ s->cram_mode = CRAM_Mode;
+ s->spctl = RawRegs[0xE0 >> 1];
+ s->sdctl = RawRegs[0xE2 >> 1];
+ s->craofb = RawRegs[0xE6 >> 1];
+
+ for(i = 0; i < 4; i++)
+  s->pris[i] = RawRegs[(0xF0 >> 1) + i];
+}
+#endif
 
 void VDP2_StateAction(StateMem* sm, const unsigned load, const bool data_only)
 {

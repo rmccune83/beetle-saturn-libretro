@@ -634,6 +634,69 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       },
       "disabled"
    },
+   {
+      "beetle_saturn_vdp1_subpixel",
+      "OpenGL VDP1 Sub-Pixel Corners (Restart Required)",
+      NULL,
+      "OpenGL renderer and above 1x only: keeps polygon edges from wobbling. The VDP1 only takes whole pixels, so games round the corners of their polygons; with this on, the calculations of both SH-2 CPUs are followed to find what was rounded away, and polygons, distorted sprites and lines are drawn where the game calculated them. Slows emulation down, and turns the SH-2 JIT off while active. An enhancement, not what the hardware does.",
+      NULL,
+      "video",
+      {
+         { "disabled", NULL },
+         { "enabled",  NULL },
+         { NULL, NULL },
+      },
+      "disabled"
+   },
+   {
+      "beetle_saturn_vdp1_sprite_filter",
+      "OpenGL VDP1 Sprite Edge Smoothing (Restart Required)",
+      NULL,
+      "OpenGL renderer and above 1x only: cuts off or fills in the corners of the stairs that slanted and curved edges in a sprite's artwork become when enlarged, using only colors that are already there; nothing is blurred. Meshes and background layers aren't affected. An enhancement, not what the hardware does.",
+      NULL,
+      "video",
+      {
+         { "disabled", NULL },
+         { "enabled",  NULL },
+         { NULL, NULL },
+      },
+      "disabled"
+   },
+   {
+      "beetle_saturn_vdp2_rotation_hires",
+      "VDP2 Rotation Layers at Output Resolution (Restart Required)",
+      NULL,
+      "OpenGL renderer and above 1x only: samples the rotation layers (ground, water and sky that stretch to the horizon, backgrounds that turn and zoom) once for every pixel of the enlarged picture instead of once per original pixel, which brings out detail in the distance. More work for the VDP2 thread. An enhancement, not what the hardware does.",
+      NULL,
+      "video",
+      {
+         { "disabled", NULL },
+         { "enabled",  NULL },
+         { NULL, NULL },
+      },
+      "disabled"
+   },
+   {
+      "beetle_saturn_vdp2_threads",
+      "VDP2 Rendering Threads (Restart Required)",
+      NULL,
+      "OpenGL renderer and above 1x only: shares the lines of the enlarged picture out among this many threads. More are faster when VDP2 rendering is what limits the speed, and keep more of the processor busy. 'Auto' uses one for every two logical processors, at most 4. At 1x one thread is always used.",
+      NULL,
+      "video",
+      {
+         { "1", NULL },
+         { "auto", "Auto" },
+         { "2", NULL },
+         { "3", NULL },
+         { "4", NULL },
+         { "5", NULL },
+         { "6", NULL },
+         { "7", NULL },
+         { "8", NULL },
+         { NULL, NULL },
+      },
+      "1"
+   },
 #endif
    {
       "beetle_saturn_multitap_port1",

@@ -36,6 +36,66 @@ uint key(ivec2 p, ivec2 sz, out bool mesh, out bool marea)
 }
 
 //
+// uFill == 2("ss.vdp1.subpixel"): with the vertices where the game calculated them, primitives that share vertices meet
+// exactly, and what's narrower than an original pixel but was drawn is really that narrow, so nothing is filled there(it
+// would eat into the edges).  What's left are holes where a game left a polygon out because it had no height or width in
+// whole pixels; most games don't draw anything else there.  Those are filled, by the same rules as below.
+//
+uvec4 FillUndrawn(ivec2 f, uvec4 c)
+{
+ ivec2 sz = textureSize(uFB, 0);
+ bool m, ma;
+
+ if(key(f, sz, m, ma) != 0u)
+  return c;
+
+ bool hole = (((f.x / uScale) ^ (f.y / uScale)) & 1) != 0;
+ ivec2 src = f;
+ int best_len = uScale;
+
+ for(int axis = 0; axis < 2; axis++)
+ {
+  ivec2 d = (axis == 0) ? ivec2(1, 0) : ivec2(0, 1);
+  uint a = 0u, b = 0u;
+  bool ha = false, hb = false;
+  int l = 0, r = 0;
+
+  for(int i = 1; i < MAX_SCALE; i++)
+  {
+   if(a == 0u)
+   {
+    a = key(f - d * i, sz, m, ma);
+    ha = (hole && m) || ma;
+    l = i;
+   }
+
+   if(b == 0u)
+   {
+    b = key(f + d * i, sz, m, ma);
+    hb = hole && m;
+    r = i;
+   }
+  }
+
+  int len = l + r - 1;
+
+  if(a != 0u && b != 0u && a != b && !ha && !hb && len < best_len)
+  {
+   best_len = len;
+   src = f - d * l;
+  }
+ }
+
+ if(src != f)
+ {
+  c = texelFetch(uFB, src, 0);
+  c.g = 2u;
+ }
+
+ return c;
+}
+
+//
 // A run of pixels narrower than one original pixel(horizontally or vertically) is a gap if the pixels on both sides of
 // it were drawn by two different primitives, both drawn later than anything in the run(or the run was never drawn).
 // That's where edges that only meet after rounding to whole original pixels(T-junctions) fall apart at the higher
@@ -54,6 +114,9 @@ uint key(ivec2 p, ivec2 sz, out bool mesh, out bool marea)
 uvec4 OutPix(ivec2 f)
 {
  uvec4 c = texelFetch(uFB, f, 0);
+
+ if(uFill == 2)
+  return FillUndrawn(f, c);
 
  if(uFill != 0)
  {
@@ -129,6 +192,49 @@ uvec4 OutPix(ivec2 f)
  return c;
 }
 
+#ifdef SPRITE_FILTER
+ivec2 fpix;	// Current original pixel.
+uint fcat;	// Its category.
+
+// An original pixel is a block of uScale x uScale pixels.  The one in the middle stands for it; at the edges of polygons
+// and such, where the block isn't of one piece, that's most likely what the original pixel would have been.
+uvec4 FTexel(ivec2 o)
+{
+ return texelFetch(uFB, clamp(fpix + o, ivec2(0), textureSize(uFB, 0) / uScale - 1) * uScale + uScale / 2, 0);
+}
+
+uint FWord(ivec2 o)
+{
+ return FTexel(o).r;
+}
+
+// Only the edges of(and in) sprites made of blocks, and none that a mesh is involved in.
+bool FAllowed(ivec2 o)
+{
+ uint c = FTexel(o).g;
+
+ return (c & 0x120u) == 0u && ((c | fcat) & 0x200u) != 0u;
+}
+
+// c: what OutPix() returned for f.
+uvec4 FilterPix(ivec2 f, uvec4 c)
+{
+ fpix = f / uScale;
+
+ uvec4 t = FTexel(ivec2(0));
+
+ // Leave it alone if it was filled in, is part of a mesh, or wasn't drawn by what the middle of the block was drawn by.
+ if(c.g == 2u || ((c.g | t.g) & 0x120u) != 0u || c.b != t.b || c.a != t.a)
+  return c;
+
+ fcat = t.g;
+
+ ivec2 o = EdgeFilter((vec2(f - fpix * uScale) + 0.5) / float(uScale));
+
+ return (o != ivec2(0)) ? FTexel(o) : c;
+}
+#endif
+
 #ifdef PACKED
 //
 // "ss.vdp1.mesh_blend": each row of the output copy is followed by a bitmap of the pixels to be mixed as a mesh by the
@@ -171,13 +277,25 @@ void main()
  }
  else
  {
+#ifdef SPRITE_FILTER
+  ivec2 f0 = ivec2(p.x * 2 + 0, p.y);
+  ivec2 f1 = ivec2(p.x * 2 + 1, p.y);
+
+  w0 = FilterPix(f0, OutPix(f0)).r;
+  w1 = FilterPix(f1, OutPix(f1)).r;
+#else
   w0 = OutPix(ivec2(p.x * 2 + 0, p.y)).r;
   w1 = OutPix(ivec2(p.x * 2 + 1, p.y)).r;
+#endif
  }
 
  // Memory order of GL_BGRA: B, G, R, A = low and high byte of w0, low and high byte of w1.
  oPacked = vec4(float(w1 & 0xFFu), float(w0 >> 8), float(w0 & 0xFFu), float(w1 >> 8)) * (1.0 / 255.0);
 #else
+#ifdef SPRITE_FILTER
+ oOut = FilterPix(p, OutPix(p));
+#else
  oOut = OutPix(p);
+#endif
 #endif
 }

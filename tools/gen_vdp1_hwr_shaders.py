@@ -28,6 +28,8 @@ SHADERS = [
     ("vdp1_hwr_tri_fs", "vdp1_hwr_tri.frag.glsl"),
     ("vdp1_hwr_output_vs", "vdp1_hwr_output.vert.glsl"),
     ("vdp1_hwr_output_fs", "vdp1_hwr_output.frag.glsl"),
+    # Not a shader: goes into the three fragment shaders after #version.
+    ("vdp1_hwr_filter_src", "vdp1_hwr_filter.glsl"),
 ]
 
 

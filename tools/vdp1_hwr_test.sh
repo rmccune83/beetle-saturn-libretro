@@ -38,6 +38,19 @@
 #  9. The game unloaded and loaded again in one process (RUNNER_RELOAD,
 #     as a frontend opening a second game): OpenGL comes up again and the
 #     second load compares with zero mismatched pixels.
+# 11. At 4x, a sprite drawn at its own size is its pixels enlarged evenly:
+#     all but a few of the last frame's pixels are 4 by 4 output pixels of
+#     one colour (a third of them weren't when texels were sampled at
+#     output pixel centres).  The runs for this and the next two are with
+#     triangles, fill_gaps and mesh_blend off.
+# 12. sprite_filter at 4x: savestates as software's, sprites smoothed (the
+#     same count is high now), and every pixel mixed gives the same frames.
+# 13. subpixel at 4x: savestates as software's, frames other than without,
+#     the same in a second run, and most vertices of the intro's polygons
+#     traced back to a fraction.
+# 14. Everything on, 4x: the same frames with 1, 2 and 8 rendering threads.
+#     (tools/vdp2_rot_test.py has the rotation layers and threads in all
+#     VDP2 modes.)
 # 10. (Last, after check 8 if it ran.)  Every run exited cleanly, through
 #     unloading the game and the core.  Mesa's d3d12 driver (WSL2,
 #     GALLIUM_DRIVER=d3d12) unloads part of itself in eglTerminate, which
@@ -59,6 +72,9 @@
 #     all its rows.  Every pixel mixed gives identical frames at 4x with
 #     deinterlacing off (which draws both lines of the pair) and with
 #     progressive.
+#
+# Runs that don't need each other's results go side by side, up to
+# VDP1_HWR_JOBS (default 4) at a time.
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -97,12 +113,22 @@ run() # name, then env and options
    grep -E '^frame +[0-9]+ (state [0-9a-f]+|[0-9]+x[0-9]+ ([0-9a-f]{16}|dupe))$' "$WORK/$name.out" > "$WORK/$name.h" || true
 }
 
+JOBS=${VDP1_HWR_JOBS:-4}
+running=0
+bg() # as run, side by side with others until the next "wait" or JOBS of them
+{
+   if [ "$running" -ge "$JOBS" ]; then wait; running=0; fi
+   run "$@" &
+   running=$((running + 1))
+}
+
 fail=0
 
 OPTS="beetle_saturn_vdp1_renderer=software"
-run sw RUNNER_HASH_EVERY=500 RUNNER_FRAME_HASH=1
+bg sw RUNNER_DUMP="$WORK/sw.ppm" RUNNER_HASH_EVERY=500 RUNNER_FRAME_HASH=1
 OPTS="beetle_saturn_vdp1_renderer=opengl"
-run gl RUNNER_HASH_EVERY=500 RUNNER_FRAME_HASH=1 RUNNER_VERBOSE=1
+bg gl RUNNER_HASH_EVERY=500 RUNNER_FRAME_HASH=1 RUNNER_VERBOSE=1
+wait; running=0
 
 if grep -q "hardware renderer unavailable" "$WORK/gl.err"; then
    grep "hardware renderer unavailable" "$WORK/gl.err" >&2
@@ -131,15 +157,36 @@ check() # log, label, number
 check "$WORK/gl.err" "opengl at 1x" 2
 
 OPTS="beetle_saturn_vdp1_renderer=opengl"
-run force MDFN_SS_VDP1_HWR_FORCEMODES=1 RUNNER_VERBOSE=1
-check "$WORK/force.err" "opengl at 1x, all write modes forced" 3
+bg force MDFN_SS_VDP1_HWR_FORCEMODES=1 RUNNER_VERBOSE=1
 
 # Enlarged output.
 OPTS="beetle_saturn_vdp1_renderer=opengl beetle_saturn_vdp1_scale=2x beetle_saturn_vdp1_fill_gaps=enabled beetle_saturn_vdp1_mesh_blend=enabled"
-run s2 RUNNER_HASH_EVERY=500 RUNNER_FRAME_HASH=1 RUNNER_VERBOSE=1
-run s2b RUNNER_HASH_EVERY=500 RUNNER_FRAME_HASH=1
-run s2brute RUNNER_FRAME_HASH=1 RUNNER_VERBOSE=1 MDFN_SS_VDP2_WIDE_BRUTE=1
-run s2lend RUNNER_FRAME_HASH=1 RUNNER_LEND=1
+bg s2 RUNNER_HASH_EVERY=500 RUNNER_FRAME_HASH=1 RUNNER_VERBOSE=1
+bg s2b RUNNER_HASH_EVERY=500 RUNNER_FRAME_HASH=1
+bg s2brute RUNNER_FRAME_HASH=1 RUNNER_VERBOSE=1 MDFN_SS_VDP2_WIDE_BRUTE=1
+bg s2lend RUNNER_FRAME_HASH=1 RUNNER_LEND=1
+OPTS="beetle_saturn_vdp1_renderer=opengl beetle_saturn_vdp1_scale=3x beetle_saturn_vdp1_mesh_blend=enabled"
+bg s3 RUNNER_FRAME_HASH=1
+bg s3brute RUNNER_FRAME_HASH=1 RUNNER_VERBOSE=1 MDFN_SS_VDP2_WIDE_BRUTE=1
+OPTS="beetle_saturn_vdp1_renderer=opengl beetle_saturn_vdp1_scale=4x beetle_saturn_vdp1_triangles=enabled"
+bg s4 RUNNER_FRAME_HASH=1
+bg s4brute RUNNER_FRAME_HASH=1 RUNNER_VERBOSE=1 MDFN_SS_VDP2_WIDE_BRUTE=1
+PLAIN="beetle_saturn_vdp1_renderer=opengl beetle_saturn_vdp1_scale=4x"
+OPTS="$PLAIN"
+bg p4 RUNNER_HASH_EVERY=500 RUNNER_FRAME_HASH=1 RUNNER_DUMP="$WORK/p4.ppm"
+OPTS="$PLAIN beetle_saturn_vdp1_sprite_filter=enabled"
+bg f4 RUNNER_HASH_EVERY=500 RUNNER_FRAME_HASH=1 RUNNER_DUMP="$WORK/f4.ppm"
+bg f4brute RUNNER_HASH_EVERY=500 RUNNER_FRAME_HASH=1 RUNNER_VERBOSE=1 MDFN_SS_VDP2_WIDE_BRUTE=1
+OPTS="$PLAIN beetle_saturn_vdp1_subpixel=enabled"
+bg v4 RUNNER_HASH_EVERY=500 RUNNER_FRAME_HASH=1 RUNNER_VERBOSE=1
+bg v4b RUNNER_HASH_EVERY=500 RUNNER_FRAME_HASH=1
+ALL="$PLAIN beetle_saturn_vdp1_triangles=enabled beetle_saturn_vdp1_fill_gaps=enabled beetle_saturn_vdp1_mesh_blend=enabled beetle_saturn_vdp1_subpixel=enabled beetle_saturn_vdp1_sprite_filter=enabled beetle_saturn_vdp2_rotation_hires=enabled"
+for th in 1 2 8; do
+   OPTS="$ALL beetle_saturn_vdp2_threads=$th"
+   bg "t$th" RUNNER_HASH_EVERY=500 RUNNER_FRAME_HASH=1 RUNNER_VERBOSE=1
+done
+wait; running=0
+check "$WORK/force.err" "opengl at 1x, all write modes forced" 3
 
 grep ' state ' "$WORK/sw.h" > "$WORK/sw.st" || true
 grep ' state ' "$WORK/s2.h" > "$WORK/s2.st" || true
@@ -173,13 +220,7 @@ brute() # frame hashes of the normal run, name of the brute run, scale
    fi
 }
 brute "$WORK/s2.f" s2brute 2
-OPTS="beetle_saturn_vdp1_renderer=opengl beetle_saturn_vdp1_scale=3x beetle_saturn_vdp1_mesh_blend=enabled"
-run s3 RUNNER_FRAME_HASH=1
-run s3brute RUNNER_FRAME_HASH=1 RUNNER_VERBOSE=1 MDFN_SS_VDP2_WIDE_BRUTE=1
 brute "$WORK/s3.h" s3brute 3
-OPTS="beetle_saturn_vdp1_renderer=opengl beetle_saturn_vdp1_scale=4x beetle_saturn_vdp1_triangles=enabled"
-run s4 RUNNER_FRAME_HASH=1
-run s4brute RUNNER_FRAME_HASH=1 RUNNER_VERBOSE=1 MDFN_SS_VDP2_WIDE_BRUTE=1
 brute "$WORK/s4.h" s4brute 4
 
 # The lent run's frames: each as the unlent run's, or a dupe.
@@ -203,6 +244,60 @@ else
    check "$WORK/reload.err" "game loaded twice in one process, second load" 9
 fi
 
+# Per mille of a 4x frame's original pixels that aren't 4 by 4 output pixels
+# of one colour.
+uneven() # software frame, enlarged frame
+{
+   "$PYTHON" - "$1" "$2" <<'PYEOF'
+import sys
+def ppm(p):
+    f = open(p, 'rb').read().split(b'\n', 3); w, h = map(int, f[1].split()); return w, h, f[3]
+w, h, _ = ppm(sys.argv[1]); W, H, p = ppm(sys.argv[2]); n = W // w
+assert n == 4 and (W, H) == (w * n, h * n)
+u = 0
+for y in range(h):
+    rows = [p[(y * n + j) * W * 3:(y * n + j + 1) * W * 3] for j in range(n)]
+    for x in range(0, W * 3, n * 3):
+        a = rows[0][x:x + n * 3]
+        u += a != a[:3] * n or any(r[x:x + n * 3] != a for r in rows)
+print(u * 1000 // (w * h))
+PYEOF
+}
+states() # run: its savestate hashes are software's
+{
+   grep ' state ' "$WORK/$1.h" > "$WORK/$1.st" || true
+   [ -s "$WORK/sw.st" ] && cmp -s "$WORK/sw.st" "$WORK/$1.st"
+}
+PYTHON=$(command -v python3 || command -v python)
+
+u=$(uneven "$WORK/sw.ppm" "$WORK/p4.ppm" || echo x)
+if ! states p4 || [ "$u" = x ] || [ "$u" -gt 50 ]; then
+   echo "FAIL 11: 4x: $u per mille of the last frame's pixels not enlarged evenly, savestates $(states p4 && echo identical || echo different)"; fail=1
+else
+   echo "ok 11: 4x: $u per mille of the last frame's pixels not enlarged evenly"
+fi
+
+f=$(uneven "$WORK/sw.ppm" "$WORK/f4.ppm" || echo x)
+if ! states f4 || [ "$f" = x ] || [ "$f" -lt 100 ] || ! cmp -s "$WORK/f4.h" "$WORK/f4brute.h" || ! grep -q "every pixel mixed" "$WORK/f4brute.err"; then
+   echo "FAIL 12: sprite_filter: $f per mille smoothed, savestates $(states f4 && echo identical || echo different), every pixel mixed $(cmp -s "$WORK/f4.h" "$WORK/f4brute.h" && echo identical || echo different)"; fail=1
+else
+   echo "ok 12: sprite_filter: savestates as software's, $f per mille smoothed, every pixel mixed gives identical frames"
+fi
+
+k=$(sed -n 's/.*of which with a known fraction=[0-9]* (\([0-9]*\)\..*/\1/p' "$WORK/v4.err" | head -1)
+if ! states v4 || cmp -s "$WORK/v4.h" "$WORK/p4.h" || ! cmp -s "$WORK/v4.h" "$WORK/v4b.h" || [ "${k:-0}" -lt 50 ]; then
+   echo "FAIL 13: subpixel: ${k:-no}% of the vertices traced, savestates $(states v4 && echo identical || echo different), frames $(cmp -s "$WORK/v4.h" "$WORK/p4.h" && echo "as without" || echo changed), second run $(cmp -s "$WORK/v4.h" "$WORK/v4b.h" && echo identical || echo different)"; fail=1
+else
+   echo "ok 13: subpixel: savestates as software's, $k% of the intro's vertices traced, identical in a second run"
+fi
+
+if ! states t1 || ! cmp -s "$WORK/t1.h" "$WORK/t2.h" || ! cmp -s "$WORK/t1.h" "$WORK/t8.h" \
+   || ! grep -q "2 rendering threads" "$WORK/t2.err" || ! grep -q "8 rendering threads" "$WORK/t8.err"; then
+   echo "FAIL 14: everything on at 4x: 1, 2 and 8 rendering threads differ, or savestates do from software"; fail=1
+else
+   echo "ok 14: everything on at 4x: 1, 2 and 8 rendering threads identical ($(wc -l < "$WORK/t1.h") state and frame hashes)"
+fi
+
 if [ -n "${VDP1_HWR_INTERLACED_GAME:-}" ]; then
    IFRAME=${VDP1_HWR_INTERLACED_FRAME:-10500}
    IPRESS=${VDP1_HWR_INTERLACED_PRESS:-3600:3,3900:3,4300:3,4800:3,6000:0,9100:3,9400:3,9700:0}
@@ -223,7 +318,7 @@ if [ -n "${VDP1_HWR_INTERLACED_GAME:-}" ]; then
    # rows that aren't in identical pairs, how many have rows that differ.
    rows() # file, N
    {
-      python3 - "$1" "$2" <<'PYEOF'
+      "$PYTHON" - "$1" "$2" <<'PYEOF'
 import sys
 d = open(sys.argv[1], 'rb').read(); n = int(sys.argv[2])
 f = d.split(b'\n', 3); w, h = map(int, f[1].split()); px = f[3]

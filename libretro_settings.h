@@ -45,5 +45,9 @@ extern unsigned setting_vdp1_scale;      /* 1: compare against the software rend
 extern bool setting_vdp1_fill_gaps;
 extern bool setting_vdp1_triangles;
 extern bool setting_vdp1_mesh_blend;
+extern bool setting_vdp1_subpixel;
+extern bool setting_vdp1_sprite_filter;
+extern bool setting_vdp2_rotation_hires;
+extern unsigned setting_vdp2_threads;    /* 0: chosen by the number of CPUs */
 
 #endif

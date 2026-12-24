@@ -26,3 +26,7 @@ unsigned setting_vdp1_scale = 1;
 bool setting_vdp1_fill_gaps = false;
 bool setting_vdp1_triangles = false;
 bool setting_vdp1_mesh_blend = false;
+bool setting_vdp1_subpixel = false;
+bool setting_vdp1_sprite_filter = false;
+bool setting_vdp2_rotation_hires = false;
+unsigned setting_vdp2_threads = 1;

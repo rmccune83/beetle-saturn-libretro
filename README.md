@@ -66,6 +66,17 @@ The installer and its updater are in the release. You need internet access on th
 
 **If a game runs Batocera's own Saturn core:** `/userdata/system/logs/batocera-launch.log` says "libretro core mednafen_saturn_hw is not installed, using ...". Check that the core was selected and that EmulationStation was restarted.
 
+## Options for the enlarged picture
+
+These apply with *VDP1 Renderer* = OpenGL and a resolution above 1x, and take effect at the next load. The enhancements are off by default.
+
+| Option | Setting | What it does |
+|---|---|---|
+| OpenGL VDP1 Sub-Pixel Corners | `beetle_saturn_vdp1_subpixel` | Keeps polygon edges from wobbling. Slows emulation down. |
+| OpenGL VDP1 Sprite Edge Smoothing | `beetle_saturn_vdp1_sprite_filter` | Smooths the stairs in enlarged sprites without blurring. |
+| VDP2 Rotation Layers at Output Resolution | `beetle_saturn_vdp2_rotation_hires` | More detail in the distance of ground, water and sky layers. More work for the VDP2 threads. |
+| VDP2 Rendering Threads | `beetle_saturn_vdp2_threads` | `1` (default) to `8`, or `auto`. More threads help when VDP2 rendering limits the speed, mostly at high resolutions or with the option above. |
+
 ## Installing in RetroArch (Windows and Linux)
 
 The release page has a zip for each platform: `beetle-saturn-hw-windows-x86_64.zip` and `beetle-saturn-hw-linux-x86_64.zip`. Each has the core, its `.info` file, `COPYING` and a README. Or build it yourself (see Building below).
@@ -143,13 +154,14 @@ Build on the machine you will run the core on.
 - `sh tools/mapped_readahead_test.sh`, `sh tools/save_writer_test.sh`: read-ahead and save writer.
 - `sh tools/deinterlacer_test.sh`: the deinterlacer, needs no game.
 - `VDP1_HWR_SYSDIR=<folder with the BIOS> sh tools/vdp1_hwr_test.sh 3000`: the renderer against software, on the HW core. Takes minutes. Check 8 also needs an interlaced game, through `VDP1_HWR_INTERLACED_GAME`.
+- `python3 tools/vdp2_rot_test.py`: rotation layers at output resolution, on the HW core. Needs no BIOS or game.
 - `sh tools/batocera/install_test.sh`: the Batocera installer and updater, against a fake Batocera root.
 - `tools/headless_runner.c` is a small frontend for running games without a window. Its options are listed at the top of the file.
 
 ## Known limitations
 
 - The GPU renderer is experimental. Triangles have known faults in some games.
-- A polygon's corners reach the VDP1 as whole original pixels. Above 1x, a long edge can step where the game rounds its corners, for example in Sega Touring Car Championship. The renderer does not fix this, because the rounding is in the game's own code.
+- A polygon's corners reach the VDP1 as whole original pixels. Above 1x, a long edge can step where the game rounds its corners, for example in Sega Touring Car Championship. *OpenGL VDP1 Sub-Pixel Corners* recovers what was rounded away. It slows emulation down and turns the SH-2 JIT off.
 - Speed: above 1x, the enlarged picture costs CPU time on the VDP2 thread and GPU time. On one fast desktop GPU, 4x cost about 8% of the frame rate in Sonic R. On a weaker laptop, 3x and 4x were CPU-limited in an interlaced 704-wide game.
 - Memory: 8x needs about 130 MB for the picture buffers, plus the deinterlacer history (about 130 MB for Adaptive, about 208 MB for FastMAD).
 - Tested on Windows with RetroArch and OpenGL on an AMD GPU, and on a Batocera 44 x86_64 box. The Linux build has run on a Batocera box and in WSL2 (on Mesa's software OpenGL, and on the AMD GPU through Mesa's d3d12 driver). A native Linux desktop with RetroArch has not been tested.

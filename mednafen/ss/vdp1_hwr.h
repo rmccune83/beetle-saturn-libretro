@@ -57,8 +57,12 @@ extern bool VDP1_HWR_Active;
  * by line; only with scale above 1.
  * mesh_blend: draw mesh sprites and polygons half-transparent instead of
  * as a checkerboard where possible; only with scale above 1.
+ * subpixel: draw polygons, distorted sprites and lines with their corners
+ * where the game calculated them (see subpix.h; SUBPIX_Init() turns the
+ * tracker on); only with scale above 1.
+ * sprite_filter: smooth the edges in sprites; only with scale above 1.
  */
-void VDP1_HWR_Init(unsigned renderer, unsigned scale, bool fill_gaps, bool triangles, bool mesh_blend);
+void VDP1_HWR_Init(unsigned renderer, unsigned scale, bool fill_gaps, bool triangles, bool mesh_blend, bool subpixel, bool sprite_filter);
 void VDP1_HWR_Kill(void);
 
 /* Discards any capture in progress (reset, save state load). */
@@ -69,8 +73,9 @@ void VDP1_HWR_Invalidate(void);
 void VDP1_HWR_PassBegin(void);
 
 /* Once for each drawing command, after the software renderer's setup for
-   the command has run, and before any of its pixels are drawn. */
-void VDP1_HWR_CmdBegin(const uint16_t* cmd_data);
+   the command has run, and before any of its pixels are drawn.
+   cmd_addr: where the command was fetched from, an index into VDP1_VRAM[]. */
+void VDP1_HWR_CmdBegin(const uint16_t* cmd_data, uint32_t cmd_addr);
 
 /* Once for each drawing command, after the software renderer has drawn
    all of its pixels. */
@@ -104,7 +109,7 @@ void VDP1_HWR_FrameStart(void);
 uint32_t VDP1_HWR_DisplaySeq(void);
 
 /*
- * For the thread that draws the display: waits for the copy that
+ * For the threads that draw the display (any number at a time): waits for the copy that
  * VDP1_HWR_DisplaySeq() promised, and returns the rows that correspond to
  * line 'line' of the original framebuffer: *scale rows of 352 * *scale
  * words each, *pitch words apart.  Returns NULL if the copy couldn't be
@@ -131,11 +136,11 @@ unsigned VDP1_HWR_OutScale(void);
 #else
 
 #define VDP1_HWR_Active 0
-#define VDP1_HWR_Init(renderer, scale, fill_gaps, triangles, mesh_blend) ((void)0)
+#define VDP1_HWR_Init(renderer, scale, fill_gaps, triangles, mesh_blend, subpixel, sprite_filter) ((void)0)
 #define VDP1_HWR_Kill() ((void)0)
 #define VDP1_HWR_Invalidate() ((void)0)
 #define VDP1_HWR_PassBegin() ((void)0)
-#define VDP1_HWR_CmdBegin(cmd_data) ((void)0)
+#define VDP1_HWR_CmdBegin(cmd_data, cmd_addr) ((void)0)
 #define VDP1_HWR_CmdEnd(cmd_data) ((void)0)
 #define VDP1_HWR_PassEnd(aborted) ((void)0)
 #define VDP1_HWR_FBWrite() ((void)0)

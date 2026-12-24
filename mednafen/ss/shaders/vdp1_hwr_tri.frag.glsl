@@ -42,6 +42,63 @@ int vstep(float pos, float len, int d)
  return clamp(n, 0, d);
 }
 
+#ifdef SPRITE_FILTER
+// How far into step n(what vstep() returned for the same arguments) that is, 0 to 1.
+float vstepf(float pos, float len, int d, int n)
+{
+ if(d <= 0)
+  return 0.5;
+
+ float fd = float(d);
+ float x = (len > fd) ? (pos * fd / (len - 1.0) + (len - 2.0) / (2.0 * (len - 1.0))) : ((pos + 0.5) * (fd + 1.0) / len);
+
+ return clamp(x - float(n), 0.0, 1.0);
+}
+
+ivec2 ftexel;	// Column and row of the current texel.
+
+bool FAllowed(ivec2 o)
+{
+ return true;
+}
+
+// Same as in main().
+uint FWord(ivec2 o)
+{
+ int cm = (vM.x >> 3) & 7;
+ bool ecd = (vM.x & 0x80) != 0;
+ bool spd = (vM.x & 0x40) != 0;
+ int t = clamp(ftexel.x + o.x, 0, vT.y - 1);
+ int base = vT.x + clamp(ftexel.y + o.y, 0, vT.z - 1) * (vT.y >> ((cm <= 1) ? 2 : ((cm <= 4) ? 1 : 0)));
+ int c;
+
+ if(cm <= 1)
+ {
+  c = (vram(base + (t >> 2)) >> (((t & 3) ^ 3) << 2)) & 0xF;
+
+  if((!ecd && c == 0xF) || (!spd && c == 0))
+   return FNOTHING;
+
+  return uint((cm == 0) ? (c | (vM.y & 0xFFF0)) : vram(((vM.y & 0xFFFC) << 2) | c));
+ }
+ else if(cm <= 4)
+ {
+  int m = (cm == 2) ? 0x3F : ((cm == 3) ? 0x7F : 0xFF);
+
+  c = (vram(base + (t >> 1)) >> (((t & 1) ^ 1) << 3)) & 0xFF;
+
+  if((!ecd && c == 0xFF) || (!spd && c == 0))
+   return FNOTHING;
+
+  return uint((c & m) | (vM.y & 0xFFFF & ~m));
+ }
+
+ c = vram(base + t);
+
+ return ((!ecd && (c & 0xC000) == 0x4000) || (!spd && c < 0x4000)) ? FNOTHING : uint(c);
+}
+#endif
+
 // Gouraud value(one component) at position 'pos' of 'len' pixels, going from g0 to g1.
 int gstep(int g0, int g1, float pos, float len)
 {
@@ -81,9 +138,10 @@ void main()
  // half a pixel, and no further outside each edge than (|n.x| + |n.y|) / 2 for the edge's unit normal n.)
  //
  {
+  float hp = ((vT.w & 0x80) != 0) ? (0.5 / float(uScale)) : 0.5;
   vec2 v[4] = vec2[4](vV0.xy, vV0.zw, vV1.xy, vV1.zw);
-  vec2 bmin = min(min(v[0], v[1]), min(v[2], v[3])) - 0.5;
-  vec2 bmax = max(max(v[0], v[1]), max(v[2], v[3])) + 0.5;
+  vec2 bmin = min(min(v[0], v[1]), min(v[2], v[3])) - hp;
+  vec2 bmax = max(max(v[0], v[1]), max(v[2], v[3])) + hp;
 
   if(any(lessThan(q, bmin)) || any(greaterThan(q, bmax)))
    discard;
@@ -93,7 +151,7 @@ void main()
    vec2 a = v[k];
    vec2 ed = v[(k + 1) & 3] - a;
 
-   if(cr(ed, q - a) * float(vS.w) < -0.5 * (abs(ed.x) + abs(ed.y)) - 1.0e-3)
+   if(cr(ed, q - a) * float(vS.w) < -hp * (abs(ed.x) + abs(ed.y)) - 1.0e-3)
     discard;
   }
  }
@@ -199,6 +257,17 @@ void main()
    tx = (vstep(cpos_d, len, (vT.y - 1) >> 1) << 1) | ((vT.w >> 5) & 1);
   else
    tx = vstep(cpos_d, len, vT.y - 1);
+#ifdef SPRITE_FILTER
+  if((vT.w & 0x100) != 0)
+  {
+   ftexel = ivec2(tx, row);
+
+   ivec2 o = EdgeFilter(vec2(vstepf(cpos_d, len, vT.y - 1, tx), vstepf(((vT.w & 8) != 0) ? (rows - 1.0 - rpos) : rpos, rows, vT.z - 1, row)));
+
+   tx += o.x;
+   row += o.y;
+  }
+#endif
   int base = vT.x + row * (vT.y >> shift);
   int color = vM.y;
   bool ecd = (mode & 0x80) != 0;

@@ -24,6 +24,9 @@
 
  do
  {
+  if(MDFN_UNLIKELY(SUBPIX_Active))
+   SUBPIX_FollowSlave();
+
   //
   // Ideally, we would place SPEPRecover: after the z->FRT event check, but doing
   // so causes gcc(multiple versions) to produce inconceivably awful code under certain conditions

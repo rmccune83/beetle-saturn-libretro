@@ -3512,6 +3512,9 @@ static INLINE void DMA_Write_WB1_u8(DMALevelS* d, uint32_t DB)
   /* sizeof(T) folds at DMA_Write macro-monomorphized form. */
   BBusRW_DB_u8_W1_SH0 (A, &DB16, NULL, &WriteOverhead, NULL);
 
+ if(MDFN_UNLIKELY(SUBPIX_Active))	/* DMA_Read_*() has already moved on. */
+  SUBPIX_DMACopy(d->CurReadBase + d->CurReadSub - 1, A, 1);
+
  SCU_DMA_TimeCounter -= WriteOverhead;
  SCU_DMA_ReadOverhead = ((int32_t)(0) < (int32_t)(SCU_DMA_ReadOverhead - WriteOverhead) ? (int32_t)(0) : (int32_t)(SCU_DMA_ReadOverhead - WriteOverhead));
  d->CurByteCount -= 1;
@@ -3528,6 +3531,9 @@ static INLINE void DMA_Write_WB1_u16(DMALevelS* d, uint32_t DB)
   /* sizeof(T) folds at DMA_Write macro-monomorphized form. */
   BBusRW_DB_u16_W1_SH0(A, &DB16, NULL, &WriteOverhead, NULL);
 
+ if(MDFN_UNLIKELY(SUBPIX_Active))	/* DMA_Read_*() has already moved on. */
+  SUBPIX_DMACopy(d->CurReadBase + d->CurReadSub - 2, A, 2);
+
  SCU_DMA_TimeCounter -= WriteOverhead;
  SCU_DMA_ReadOverhead = ((int32_t)(0) < (int32_t)(SCU_DMA_ReadOverhead - WriteOverhead) ? (int32_t)(0) : (int32_t)(SCU_DMA_ReadOverhead - WriteOverhead));
  d->CurByteCount -= 2;
@@ -3543,6 +3549,9 @@ static INLINE void DMA_Write_WB1_u32(DMALevelS* d, uint32_t DB)
   DB16 = DB >> (((A & 0x2) ^ 0x2) * 8);
   /* sizeof(T) folds at DMA_Write macro-monomorphized form. */
   BBusRW_DB_u32_W1_SH0(A, &DB16, NULL, &WriteOverhead, NULL);
+
+ if(MDFN_UNLIKELY(SUBPIX_Active))	/* DMA_Read_*() has already moved on. */
+  SUBPIX_DMACopy(d->CurReadBase + d->CurReadSub - 4, A, 4);
 
  SCU_DMA_TimeCounter -= WriteOverhead;
  SCU_DMA_ReadOverhead = ((int32_t)(0) < (int32_t)(SCU_DMA_ReadOverhead - WriteOverhead) ? (int32_t)(0) : (int32_t)(SCU_DMA_ReadOverhead - WriteOverhead));
@@ -3564,6 +3573,9 @@ static INLINE void DMA_Write_WB2_u8(DMALevelS* d, uint32_t DB)
    ((uint8_t*)WorkRAMH)[boff_ ^ 1] = val_;
 #endif
 
+ if(MDFN_UNLIKELY(SUBPIX_Active))	/* DMA_Read_*() has already moved on. */
+  SUBPIX_DMACopy(d->CurReadBase + d->CurReadSub - 1, A, 1);
+
  SCU_DMA_TimeCounter -= WriteOverhead;
  SCU_DMA_ReadOverhead = ((int32_t)(0) < (int32_t)(SCU_DMA_ReadOverhead - WriteOverhead) ? (int32_t)(0) : (int32_t)(SCU_DMA_ReadOverhead - WriteOverhead));
  d->CurByteCount -= 1;
@@ -3578,6 +3590,9 @@ static INLINE void DMA_Write_WB2_u16(DMALevelS* d, uint32_t DB)
   const uint32_t boff_ = A & 0xFFFFF;
   const uint16_t val_ = DB >> (((A & 3) ^ (4 - 2)) << 3);
   WorkRAMH[boff_ >> 1] = val_;
+
+ if(MDFN_UNLIKELY(SUBPIX_Active))	/* DMA_Read_*() has already moved on. */
+  SUBPIX_DMACopy(d->CurReadBase + d->CurReadSub - 2, A, 2);
 
  SCU_DMA_TimeCounter -= WriteOverhead;
  SCU_DMA_ReadOverhead = ((int32_t)(0) < (int32_t)(SCU_DMA_ReadOverhead - WriteOverhead) ? (int32_t)(0) : (int32_t)(SCU_DMA_ReadOverhead - WriteOverhead));
@@ -3595,6 +3610,9 @@ static INLINE void DMA_Write_WB2_u32(DMALevelS* d, uint32_t DB)
 
    WorkRAMH[(boff_ >> 1) + 0] = (uint32_t)val_ >> 16;
    WorkRAMH[(boff_ >> 1) + 1] = val_;
+
+ if(MDFN_UNLIKELY(SUBPIX_Active))	/* DMA_Read_*() has already moved on. */
+  SUBPIX_DMACopy(d->CurReadBase + d->CurReadSub - 4, A, 4);
 
  SCU_DMA_TimeCounter -= WriteOverhead;
  SCU_DMA_ReadOverhead = ((int32_t)(0) < (int32_t)(SCU_DMA_ReadOverhead - WriteOverhead) ? (int32_t)(0) : (int32_t)(SCU_DMA_ReadOverhead - WriteOverhead));

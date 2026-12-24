@@ -37,7 +37,7 @@ extern "C" {
 #endif
 
 bool VDP2REND_Init(const bool IsPAL, const uint64_t affinity) MDFN_COLD;
-void VDP2REND_SetGetVideoParams(struct MDFNGI* gi, const bool caspect, const int sls, const int sle, const bool show_h_overscan, const bool dohblend) MDFN_COLD;
+void VDP2REND_SetGetVideoParams(struct MDFNGI* gi, const bool caspect, const int sls, const int sle, const bool show_h_overscan, const bool dohblend, const bool rotation_hires, const unsigned threads) MDFN_COLD;
 void VDP2REND_Kill(void) MDFN_COLD;
 void VDP2REND_GetGunXTranslation(const bool clock28m, int32_t* sn, int32_t* on, int32_t* d);
 void VDP2REND_StartFrame(struct EmulateSpecStruct* espec, const bool clock28m, const int SurfInterlaceField);
@@ -70,11 +70,19 @@ struct VDP2Rend_RotVars
  int32_t kx, ky;	 // .16
  uint32_t KAstAccum;
  uint32_t DKAx;
+#ifdef HAVE_VDP1_HWR
+ /* What the next line adds to Xsp, Ysp and KAstAccum. */
+ int32_t dXspL, dYspL;	// .10
+ uint32_t DKAst;
+#endif
 };
 
 struct VDP2Rend_LIB
 {
  struct VDP2Rend_RotVars rv[2];
+#ifdef HAVE_VDP1_HWR
+ bool rv_valid;	// Whether rv is this line's; it's left alone on lines without rotation layers.
+#endif
  bool vdp1_hires8;
  bool vdp1_alt_hires8;
  bool vdp1_alt_valid;

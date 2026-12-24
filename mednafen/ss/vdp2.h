@@ -47,7 +47,7 @@ uint32_t VDP2_Write16Burst_DB(uint32_t base, uint32_t n16, uint32_t add_mode, co
 uint16_t VDP2_Read16_DB(uint32_t A) MDFN_HOT;
 
 bool VDP2_Init(const bool IsPAL, const uint64_t affinity) MDFN_COLD;
-void VDP2_SetGetVideoParams(struct MDFNGI* gi, const bool caspect, const int sls, const int sle, const bool show_h_overscan, const bool dohblend) MDFN_COLD;
+void VDP2_SetGetVideoParams(struct MDFNGI* gi, const bool caspect, const int sls, const int sle, const bool show_h_overscan, const bool dohblend, const bool rotation_hires, const unsigned threads) MDFN_COLD;
 void VDP2_Kill(void) MDFN_COLD;
 void VDP2_StateAction(StateMem* sm, const unsigned load, const bool data_only) MDFN_COLD;
 
@@ -163,6 +163,25 @@ enum
  GSREG_PRINB,
  GSREG_PRIR
 };
+
+/*
+ * What it takes to tell which colour the VDP2 makes of a word in the VDP1's
+ * framebuffer; for the VDP1 GPU renderer's sprite filter.  16-bit members
+ * only, so that it can be compared and passed on as an array of words.
+ */
+struct VDP2_SpriteColorState
+{
+ uint16_t cram[2048];	/* As stored: in the modes with 24-bit colours, the upper halves of all colours, then the lower halves. */
+ uint16_t cram_mode;	/* 2 and 3 are the modes with 24-bit colours. */
+ uint16_t spctl;
+ uint16_t sdctl;
+ uint16_t craofb;
+ uint16_t pris[4];	/* PRISA through PRISD */
+};
+
+#ifdef HAVE_VDP1_HWR
+void VDP2_GetSpriteColorState(struct VDP2_SpriteColorState* s);
+#endif
 
 static INLINE uint32_t VDP2_PeekLine(void) { return VCounter; }
 static INLINE uint32_t VDP2_PeekHPos(void) { return HCounter; }

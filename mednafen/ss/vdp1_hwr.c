@@ -77,6 +77,8 @@
 #include "vdp1.h"
 #include "vdp1_common.h"
 #include "vdp1_hwr.h"
+#include "vdp2.h"
+#include "subpix.h"
 #include "vdp1_glctx.h"
 #include "vdp1_hwr_shaders.h"
 
@@ -136,6 +138,10 @@ enum
     number (low 16 bits, high bits). */
  OP_PRESENT,
 
+ /* What the VDP2 currently makes of framebuffer words (sprite_filter): a
+    struct VDP2_SpriteColorState, ColorStateWords words. */
+ OP_COLORS,
+
  /* End of a pass: GPU primitive count, fallback count, the emulation
     thread's counters (END_COUNTERS 32-bit values, low half first), and at
     scale 1 FBWords framebuffer words to compare against. */
@@ -152,6 +158,9 @@ enum
  EC_SYSCLIP,		/* ...system clip, */
  EC_COORDS,		/* ...coordinates out of range, */
  EC_EXTENT,		/* ...too large. */
+ EC_FRAC_TOTAL,		/* Vertex coordinates of polygons, distorted sprites and lines (subpixel), */
+ EC_FRAC_KNOWN,		/* ...of which with a known fraction, */
+ EC_FRAC_NONZERO,	/* ...other than 0. */
  END_COUNTERS
 };
 
@@ -170,6 +179,7 @@ typedef struct
 } PrimSetup;
 
 #define PrimSetupWords ((sizeof(PrimSetup) + 1) / 2)
+#define ColorStateWords (sizeof(struct VDP2_SpriteColorState) / sizeof(uint16_t))
 
 enum
 {
@@ -180,7 +190,8 @@ enum
  PR_UX0, PR_UY0, PR_UX1, PR_UY1,	/* User clip, as stored (13 bits). */
  PR_FLAGS,
  PR_CLUT,		/* Colour lookup table as latched by the VDP1, 16 words (sprites in colour mode 1 only). */
- PR_SETUP = PR_CLUT + 16	/* PrimSetup (sprites and polygons only). */
+ PR_FRAC = PR_CLUT + 16,	/* What the game rounded away from the 8 coordinates (subpixel); see SUBPIX_GetVRAM(). */
+ PR_SETUP = PR_FRAC + 8	/* PrimSetup (sprites and polygons only). */
 };
 
 #define PR__COUNT (PR_SETUP + PrimSetupWords)
@@ -206,16 +217,30 @@ enum
  /* Not a category: set on the GPU's pixels (above the 8 bits of category)
     where a mesh, or its hole, is to be mixed by the VDP2 renderer
     (mesh_blend); passed on to it in the output copies. */
- CAT_MESHAREA  = 0x100
+ CAT_MESHAREA  = 0x100,
+
+ /* Likewise (sprite_filter): set on the pixels of sprites that aren't
+    zoomed, whose original pixels are exact blocks of Scale x Scale
+    pixels. */
+ CAT_BLOCKS    = 0x200
 };
 
 /*
  * Settings, fixed from VDP1_HWR_Init() to VDP1_HWR_Kill().
  */
 static unsigned Scale = 1;
-static bool FillGaps = false;
+/* Which gaps the output pass fills; see OutPix() and FillUndrawn() in
+   shaders/vdp1_hwr_output.frag.glsl. */
+enum
+{
+ FILL_NONE = 0,
+ FILL_ALL = 1,		/* fill_gaps */
+ FILL_UNDRAWN = 2	/* Only pixels that nothing drew (subpixel by itself). */
+};
+static unsigned FillGaps = FILL_NONE;
 static bool Triangles = false;	/* Opaque sprites and polygons as triangles; see the tri shaders. */
 static bool MeshBlend = false;	/* Mesh primitives half-transparent; see the line fragment shader and VDP1_HWR_DisplayRows(). */
+static bool SpriteFilter = false;	/* The edges in sprites smoothed; see shaders/vdp1_hwr_filter.glsl. */
 
 /* Words per row of the output copies: 352 * Scale pixels, and with
    MeshBlend the bitmap of pixels the VDP2 renderer is to mix as a mesh
@@ -304,6 +329,7 @@ static struct
  unsigned which;
  uint32_t gen;
  uint32_t seq;
+ struct VDP2_SpriteColorState colors;	/* Only with SpriteFilter. */
 } LastPresent;
 
 /*
@@ -642,6 +668,20 @@ static void AppendVRAM(const uint32_t addr, const uint32_t count, const bool at,
  memcpy(&b[5], &VDP1_VRAM[addr], count * sizeof(uint16_t));
 }
 
+static void AppendColors(void)
+{
+ struct VDP2_SpriteColorState s;
+ uint16_t* const b = AppendWords(1 + ColorStateWords);
+
+ if(!b)
+  return;
+
+ VDP2_GetSpriteColorState(&s);
+
+ b[0] = OP_COLORS;
+ memcpy(&b[1], &s, sizeof(s));
+}
+
 static INLINE void FlushVRAMDirty(const bool at)
 {
  if(MDFN_UNLIKELY(VRAMDirtyMin <= VRAMDirtyMax))
@@ -726,11 +766,45 @@ static void AppendFallback(const uint16_t* cmd)
 }
 
 /*
+ * subpixel: fractions of the vertices' coordinates, SUBPIX_UNKNOWN where
+ * there aren't any.
+ */
+static void GetFractions(const uint16_t* cmd, const uint32_t cmd_addr, int16_t* const f)
+{
+ const unsigned type = cmd[0] & 0x7;
+ const unsigned count = (type == 0x6) ? 4 : 8;
+ unsigned i;
+
+ for(i = 0; i < 8; i++)
+  f[i] = SUBPIX_UNKNOWN;
+
+ if(!SUBPIX_Active || type < 0x2)
+  return;
+
+ SUBPIX_GetVRAM(cmd_addr + 0x6, &cmd[0x6], count, f);
+
+ EmuCounters[EC_FRAC_TOTAL] += count;
+ for(i = 0; i < count; i++)
+ {
+  EmuCounters[EC_FRAC_KNOWN] += (f[i] != SUBPIX_UNKNOWN);
+  EmuCounters[EC_FRAC_NONZERO] += (f[i] != SUBPIX_UNKNOWN && f[i] != 0);
+ }
+
+ /* For the shares of each; keep them from wrapping around. */
+ if(EmuCounters[EC_FRAC_TOTAL] >= 0x80000000U)
+ {
+  EmuCounters[EC_FRAC_TOTAL] >>= 1;
+  EmuCounters[EC_FRAC_KNOWN] >>= 1;
+  EmuCounters[EC_FRAC_NONZERO] >>= 1;
+ }
+}
+
+/*
  * Decides whether a drawing command is something the GPU path handles, and
  * if so, records it.  Returns true if the command is taken care of (which
  * includes it not drawing anything at all).
  */
-static bool SetupPrim(const uint16_t* cmd)
+static bool SetupPrim(const uint16_t* cmd, const uint32_t cmd_addr)
 {
  const uint16_t mode = cmd[0x2];
  uint16_t* r;
@@ -821,6 +895,8 @@ static bool SetupPrim(const uint16_t* cmd)
  else
   memset(&r[PR_CLUT], 0, 16 * sizeof(uint16_t));
 
+ GetFractions(cmd, cmd_addr, (int16_t*)&r[PR_FRAC]);
+
  if((cmd[0] & 0x7) <= 0x4)
  {
   PrimSetup ps;
@@ -853,6 +929,9 @@ void VDP1_HWR_Invalidate(void)
 
 void VDP1_HWR_PassBegin(void)
 {
+ if(SUBPIX_Active)
+  SUBPIX_DrawStart();
+
  PassChunkPrims = 0;
  PassValid = false;
  PassDirty = false;
@@ -895,6 +974,9 @@ void VDP1_HWR_PassBegin(void)
    AppendUpload(0, 0, FBW, FBH);
  }
 
+ if(PassValid && SpriteFilter)
+  AppendColors();
+
  if(PassValid)
   AppendVRAM(0, VRAMWords, false, 0);
 
@@ -902,14 +984,14 @@ void VDP1_HWR_PassBegin(void)
  VRAMDirtyMax = 0;
 }
 
-void VDP1_HWR_CmdBegin(const uint16_t* cmd_data)
+void VDP1_HWR_CmdBegin(const uint16_t* cmd_data, const uint32_t cmd_addr)
 {
  if(!PassValid)
   return;
 
  Pending.valid = true;
  Pending.textured = false;
- Pending.gpu = SetupPrim(cmd_data);
+ Pending.gpu = SetupPrim(cmd_data, cmd_addr);
  Pending.textured = Pending.gpu && !(cmd_data[0] & 0x4);
  Pending.eos = (bool)(VDP1_FBCR & VDP1_FBCR_EOS);
 }
@@ -1006,7 +1088,11 @@ void VDP1_HWR_VRAMWrite(const uint32_t word_addr)
 void VDP1_HWR_FrameStart(void)
 {
  unsigned disp;
- uint16_t rec[4];
+ uint16_t rec[1 + ColorStateWords + 4];
+ uint16_t* d = rec;
+ size_t rec_words = 4;
+ struct VDP2_SpriteColorState colors;
+ bool same_colors = true;
 
  DispSeq = 0;
 
@@ -1027,8 +1113,16 @@ void VDP1_HWR_FrameStart(void)
  if(!LastEndValid[disp] || memcmp(VDP1_FB[disp], LastEnd[disp], sizeof(LastEnd[0])))
   return;
 
+ /* The sprite filter depends on the colours, too (they may all have been
+    black, and are being faded in now). */
+ if(SpriteFilter)
+ {
+  VDP2_GetSpriteColorState(&colors);
+  same_colors = LastPresent.valid && !memcmp(&colors, &LastPresent.colors, sizeof(colors));
+ }
+
  /* Same contents as last time? */
- if(LastPresent.valid && LastPresent.which == disp && LastPresent.gen == LastEndGen[disp])
+ if(LastPresent.valid && LastPresent.which == disp && LastPresent.gen == LastEndGen[disp] && same_colors)
  {
   DispSeq = LastPresent.seq;
   return;
@@ -1037,10 +1131,19 @@ void VDP1_HWR_FrameStart(void)
  if(!++PresentSeqCounter)
   PresentSeqCounter++;
 
- rec[0] = OP_PRESENT;
- rec[1] = disp;
- rec[2] = PresentSeqCounter & 0xFFFF;
- rec[3] = PresentSeqCounter >> 16;
+ if(SpriteFilter)
+ {
+  *d++ = OP_COLORS;
+  memcpy(d, &colors, sizeof(colors));
+  d += ColorStateWords;
+  LastPresent.colors = colors;
+  rec_words += 1 + ColorStateWords;
+ }
+
+ d[0] = OP_PRESENT;
+ d[1] = disp;
+ d[2] = PresentSeqCounter & 0xFFFF;
+ d[3] = PresentSeqCounter >> 16;
 
  /*
   * Out to the render thread now: the VDP2 renderer will wait for it.  In
@@ -1051,16 +1154,16 @@ void VDP1_HWR_FrameStart(void)
   */
  if(CurOpen && PassValid)
  {
-  uint16_t* const b = AppendWords(4);
+  uint16_t* const b = AppendWords(rec_words);
 
   if(b && OpenPrimOffs != NO_OPEN_PRIM)
   {
-   memmove(CurBuf + OpenPrimOffs + 4, CurBuf + OpenPrimOffs, (size_t)(b - (CurBuf + OpenPrimOffs)) * sizeof(uint16_t));
-   memcpy(CurBuf + OpenPrimOffs, rec, sizeof(rec));
-   OpenPrimOffs += 4;
+   memmove(CurBuf + OpenPrimOffs + rec_words, CurBuf + OpenPrimOffs, (size_t)(b - (CurBuf + OpenPrimOffs)) * sizeof(uint16_t));
+   memcpy(CurBuf + OpenPrimOffs, rec, rec_words * sizeof(uint16_t));
+   OpenPrimOffs += rec_words;
   }
   else if(b)
-   memcpy(b, rec, sizeof(rec));
+   memcpy(b, rec, rec_words * sizeof(uint16_t));
 
   if(!b || !HandOver())
   {
@@ -1077,8 +1180,8 @@ void VDP1_HWR_FrameStart(void)
   }
 
   /* A slot left over from a pass that was given up holds nothing wanted. */
-  memcpy(CurBuf, rec, sizeof(rec));
-  PublishSlot(4);
+  memcpy(CurBuf, rec, rec_words * sizeof(uint16_t));
+  PublishSlot(rec_words);
  }
 
  LastPresent.valid = true;
@@ -1272,6 +1375,7 @@ enum
  HGL_STREAM_DRAW = 0x88E0,
  HGL_STREAM_READ = 0x88E1,
  HGL_RGBA8 = 0x8058,
+ HGL_RGBA8UI = 0x8D7C,
  HGL_BGRA = 0x80E1,
  HGL_UNSIGNED_BYTE = 0x1401,
  HGL_PIXEL_PACK_BUFFER = 0x88EB,
@@ -1298,7 +1402,8 @@ enum
  TU_BG,		/* Copy of the framebuffer for primitives that read it. */
  TU_CLUT,	/* Colour lookup tables of the sprites being drawn, one per row. */
  TU_SCRATCH,	/* Whatever is being uploaded to (normally the framebuffer). */
- TU_OUTPUT	/* Output copy of the framebuffer. */
+ TU_OUTPUT,	/* Output copy of the framebuffer. */
+ TU_COLORS	/* Colours of all framebuffer words, 256 per row (sprite_filter); see RT_SetColors(). */
 };
 
 /*
@@ -1312,7 +1417,7 @@ enum
  IN_TEADJ, IN_NSTOP, IN_FLAGS, IN_CAT,	/* ...; number of texture steps at which the second end code is hit. */
  IN_SCX, IN_SCY, IN_TEXLO, IN_TEXHI,	/* System clip; address of the texture row in VRAM, split into 9-bit halves. */
  IN_UX0, IN_UY0, IN_UX1, IN_UY1,	/* User clip */
- IN_PRIM, IN_PAD0, IN_PAD1, IN_PAD2,	/* Number of the primitive since the framebuffer's epoch began (low 16 bits); unused. */
+ IN_PRIM, IN_FSIZE, IN_FROW, IN_FROWPOS,	/* Number of the primitive since the framebuffer's epoch began (low 16 bits); for sprites to be filtered as they're drawn (otherwise 0), width in texels / 8 | height << 6, texture row, and position in the row (0...256). */
  IN__COUNT
 };
 
@@ -1339,6 +1444,8 @@ enum
  TI_TEXLO, TI_TEXHI, TI_TW, TI_TH,	/* Texture address in VRAM split into 9-bit halves; width and height in texels. */
  TI_UX0, TI_UY0, TI_UX1, TI_UY1,	/* User clip (framebuffer pixels) */
  TI_SCX, TI_SCY, TI_FLAGS, TI_DMAX,	/* System clip (framebuffer pixels); flags (TIF_*); steps along the edges. */
+ TI_FX0, TI_FY0, TI_FX1, TI_FY1,	/* What to add to vertices A and B, in 1/256 pixel (subpixel; otherwise 0). */
+ TI_FX2, TI_FY2, TI_FX3, TI_FY3,	/* ...C and D. */
  TI__COUNT
 };
 
@@ -1347,6 +1454,9 @@ enum
 #define TIF_VINV     0x8
 #define TIF_HSS      0x10	/* High-speed shrink */
 #define TIF_EOS      0x20	/* Even/odd coordinate select (FBCR) as it was for the primitive */
+#define TIF_CCW      0x40	/* Vertices go around counterclockwise (as displayed). */
+#define TIF_EXACT    0x80	/* Vertices are where the game calculated them, and it's not a rectangle: covers only half an enlarged pixel more. */
+#define TIF_FILTER   0x100	/* sprite_filter: to be filtered as it's drawn. */
 
 /* Instances not yet drawn; only one of the two buffers has anything in it
    at a time.  Full buffers are drawn and emptied. */
@@ -1375,6 +1485,10 @@ static uint32_t FBPrims[2];	/* Primitives drawn into each framebuffer since its 
 static uint32_t CurPrimSerial;	/* Number of the primitive being drawn, stored with each pixel; at most 0xFFFE. */
 static unsigned CurWhich;
 static int32_t GLEpochLoc, GLFillEpochLoc;
+static uint32_t GLColorsTex;
+static struct VDP2_SpriteColorState ColorsState;	/* What GLColorsTex was made from. */
+static bool ColorsValid;
+static uint8_t ColorsBuf[0x10000][4];
 static uint32_t GLTexFB[2], GLFBOFB[2];	/* One per VDP1 framebuffer; GLTex and GLFBO are the ones being drawn into. */
 
 #define CLUTRowsMax 1024
@@ -1458,6 +1572,12 @@ static void PrintStats(void)
   log_cb(RETRO_LOG_INFO, "[VDP1-HWR]  render thread, average per pass: uploads %.2f ms, drawing %.2f ms, waiting for the GPU %.2f ms\n",
 	Stats.t_upload / 1000.0 / Stats.passes, Stats.t_draw / 1000.0 / Stats.passes, Stats.t_finish / 1000.0 / Stats.passes);
 
+ if(Stats.emu[EC_FRAC_TOTAL])
+  log_cb(RETRO_LOG_INFO, "[VDP1-HWR]  vertex coordinates of polygons, distorted sprites and lines=%u, of which with a known fraction=%u (%.2f%%), other than 0=%u (%.2f%%)\n",
+	(unsigned)Stats.emu[EC_FRAC_TOTAL],
+	(unsigned)Stats.emu[EC_FRAC_KNOWN], 100.0 * Stats.emu[EC_FRAC_KNOWN] / Stats.emu[EC_FRAC_TOTAL],
+	(unsigned)Stats.emu[EC_FRAC_NONZERO], 100.0 * Stats.emu[EC_FRAC_NONZERO] / Stats.emu[EC_FRAC_TOTAL]);
+
  if(Stats.emu[EC_FB_MODE] | Stats.emu[EC_SYSCLIP] | Stats.emu[EC_COORDS] | Stats.emu[EC_EXTENT])
   log_cb(RETRO_LOG_INFO, "[VDP1-HWR]  software copies by reason: framebuffer mode=%u, system clip=%u, coordinates out of range=%u, too large=%u\n",
 	(unsigned)Stats.emu[EC_FB_MODE], (unsigned)Stats.emu[EC_SYSCLIP], (unsigned)Stats.emu[EC_COORDS], (unsigned)Stats.emu[EC_EXTENT]);
@@ -1514,9 +1634,9 @@ static uint32_t CompileShader(const uint32_t type, const char* const* src)
  return sh;
 }
 
-static uint32_t RT_MakeProgram(const char* const* vs_src, const char* const* fs_src)
+/* Takes over vs, a vertex shader or 0. */
+static uint32_t RT_MakeProgram2(const uint32_t vs, const char* const* fs_src)
 {
- const uint32_t vs = CompileShader(HGL_VERTEX_SHADER, vs_src);
  uint32_t fs, prog;
  int32_t status = 0;
 
@@ -1551,48 +1671,69 @@ static uint32_t RT_MakeProgram(const char* const* vs_src, const char* const* fs_
 }
 
 /*
- * The output pass's fragment shader with the scale and whether to fill
- * built in as constants, which lets the compiler unroll its loops to the
- * exact bounds (and leaves a plain copy when not filling); much faster on
- * some GPUs.  packed: the variant that makes the output copy for display.
+ * Shader source with what depends on the settings put in.
+ *
+ * The output pass's fragment shader gets the scale and what to fill as
+ * constants, which lets the compiler unroll its loops to the exact bounds
+ * (and leaves a plain copy when not filling); much faster on some GPUs.
+ *
+ * define: a line to go in after #version, or NULL.  filter: with
+ * sprite_filter, make shaders/vdp1_hwr_filter.glsl part of it.
  */
-#define FILL_SRC_MAX 512
-static const char* FillSrc[FILL_SRC_MAX];
+#define SHADER_SRC_MAX 1024
+static const char* ShaderSrc[SHADER_SRC_MAX];
 static char FillLineScale[64], FillLineFill[64], FillLineMask[64], FillLineMax[64];
 
-static const char* const* BuildFillSource(const bool packed)
+static const char* const* BuildSource(const char* const* src, const char* define, const bool filter)
 {
- const char* const* src = vdp1_hwr_output_fs;
+ const bool output = (src == vdp1_hwr_output_fs);
  unsigned n = 0;
- unsigned i;
+ unsigned i, j;
 
  sprintf(FillLineScale, "const int uScale = %u;\n", Scale);
- sprintf(FillLineFill, "const int uFill = %d;\n", (FillGaps && Scale > 1) ? 1 : 0);
+ sprintf(FillLineFill, "const int uFill = %u;\n", (Scale > 1) ? FillGaps : (unsigned)FILL_NONE);
  sprintf(FillLineMask, "const int uMask = %d;\n", MeshBlend ? 1 : 0);
  sprintf(FillLineMax, "const int MAX_SCALE = %u;\n", HWR_MAX(2, Scale));
 
- for(i = 0; src[i] && n < (FILL_SRC_MAX - 2); i++)
+ for(i = 0; src[i] && n < (SHADER_SRC_MAX - 2); i++)
  {
   const char* line = src[i];
 
-  if(!strncmp(line, "uniform int uScale;", 19))
-   line = FillLineScale;
-  else if(!strncmp(line, "uniform int uFill;", 18))
-   line = FillLineFill;
-  else if(!strncmp(line, "uniform int uMask;", 18))
-   line = FillLineMask;
-  else if(!strncmp(line, "const int MAX_SCALE = 8;", 24))
-   line = FillLineMax;
+  if(output)
+  {
+   if(!strncmp(line, "uniform int uScale;", 19))
+    line = FillLineScale;
+   else if(!strncmp(line, "uniform int uFill;", 18))
+    line = FillLineFill;
+   else if(!strncmp(line, "uniform int uMask;", 18))
+    line = FillLineMask;
+   else if(!strncmp(line, "const int MAX_SCALE = 8;", 24))
+    line = FillLineMax;
+  }
 
-  FillSrc[n++] = line;
+  ShaderSrc[n++] = line;
 
   /* After #version */
-  if(!i && packed)
-   FillSrc[n++] = "#define PACKED 1\n";
- }
- FillSrc[n] = NULL;
+  if(!i)
+  {
+   if(define)
+    ShaderSrc[n++] = define;
 
- return FillSrc;
+   if(filter && SpriteFilter)
+   {
+    for(j = 0; vdp1_hwr_filter_src[j] && n < (SHADER_SRC_MAX - 2); j++)
+     ShaderSrc[n++] = vdp1_hwr_filter_src[j];
+   }
+  }
+ }
+ ShaderSrc[n] = NULL;
+
+ return ShaderSrc;
+}
+
+static uint32_t RT_MakeProgram(const char* const* vs_src, const char* const* fs_src)
+{
+ return RT_MakeProgram2(CompileShader(HGL_VERTEX_SHADER, vs_src), fs_src);
 }
 
 static uint32_t MakeTexture(const unsigned unit, const uint32_t iformat, const int32_t w, const int32_t h, const uint32_t format)
@@ -1692,32 +1833,45 @@ static bool RT_InitGL(void)
  GLTex = GLTexFB[0];
  GLFBO = GLFBOFB[0];
 
+ if(SpriteFilter)
+  GLColorsTex = MakeTexture(TU_COLORS, HGL_RGBA8UI, 256, 256, HGL_RGBA_INTEGER);
+ ColorsValid = false;
+
  /* Row 0 of the texture is line 0 of the VDP1 framebuffer; there's no
     vertical flip anywhere. */
  glViewport(0, 0, FBW * Scale, FBH * Scale);
 
  /* Shaders */
- if(!(GLPackProg = RT_MakeProgram(vdp1_hwr_output_vs, BuildFillSource(true))))
+ if(!(GLPackProg = RT_MakeProgram(vdp1_hwr_output_vs, BuildSource(vdp1_hwr_output_fs, "#define PACKED 1\n", true))))
   return false;
 
  glUseProgram(GLPackProg);
  glUniform1i(glGetUniformLocation(GLPackProg, "uFB"), TU_SCRATCH);
+ glUniform1i(glGetUniformLocation(GLPackProg, "uColors"), TU_COLORS);
  GLPackEpochLoc = glGetUniformLocation(GLPackProg, "uEpoch");
 
- if(!(GLFillProg = RT_MakeProgram(vdp1_hwr_output_vs, BuildFillSource(false))))
+ if(!(GLFillProg = RT_MakeProgram(vdp1_hwr_output_vs, BuildSource(vdp1_hwr_output_fs, NULL, true))))
   return false;
 
  glUseProgram(GLFillProg);
  glUniform1i(glGetUniformLocation(GLFillProg, "uFB"), TU_SCRATCH);
+ glUniform1i(glGetUniformLocation(GLFillProg, "uColors"), TU_COLORS);
  GLFillEpochLoc = glGetUniformLocation(GLFillProg, "uEpoch");
 
- if(!(GLProg = RT_MakeProgram(vdp1_hwr_line_vs, vdp1_hwr_line_fs)))
-  return false;
+ {
+  /* Compiled before the fragment shader's source is put together in the
+     same place. */
+  const uint32_t vs = CompileShader(HGL_VERTEX_SHADER, BuildSource(vdp1_hwr_line_vs, SpriteFilter ? "#define SPRITE_FILTER 1\n" : NULL, false));
+
+  if(!(GLProg = RT_MakeProgram2(vs, BuildSource(vdp1_hwr_line_fs, NULL, true))))
+   return false;
+ }
 
  glUseProgram(GLProg);
  glUniform1i(glGetUniformLocation(GLProg, "uVRAM"), TU_VRAM);
  glUniform1i(glGetUniformLocation(GLProg, "uBg"), TU_BG);
  glUniform1i(glGetUniformLocation(GLProg, "uCLUT"), TU_CLUT);
+ glUniform1i(glGetUniformLocation(GLProg, "uColors"), TU_COLORS);
  glUniform1i(glGetUniformLocation(GLProg, "uScale"), Scale);
  glUniform1i(glGetUniformLocation(GLProg, "uMeshBlend"), MeshBlend);
  GLSerialBaseLoc = glGetUniformLocation(GLProg, "uSerialBase");
@@ -1743,11 +1897,12 @@ static bool RT_InitGL(void)
  /* Opaque sprites and polygons as triangles. */
  if(Triangles)
  {
-  if(!(GLTriProg = RT_MakeProgram(vdp1_hwr_tri_vs, vdp1_hwr_tri_fs)))
+  if(!(GLTriProg = RT_MakeProgram(vdp1_hwr_tri_vs, BuildSource(vdp1_hwr_tri_fs, NULL, true))))
    return false;
 
   glUseProgram(GLTriProg);
   glUniform1i(glGetUniformLocation(GLTriProg, "uVRAM"), TU_VRAM);
+  glUniform1i(glGetUniformLocation(GLTriProg, "uColors"), TU_COLORS);
   glUniform1i(glGetUniformLocation(GLTriProg, "uScale"), Scale);
   GLTriEpochLoc = glGetUniformLocation(GLTriProg, "uEpoch");
   glUseProgram(GLProg);
@@ -1840,6 +1995,7 @@ static void RT_KillGL(void)
   if(GLBgTex) glDeleteTextures(1, &GLBgTex);
   if(GLCLUTTex) glDeleteTextures(1, &GLCLUTTex);
   if(GLVRAMTex) glDeleteTextures(1, &GLVRAMTex);
+  if(GLColorsTex) glDeleteTextures(1, &GLColorsTex);
  }
 
  GLTriProg = GLTriVBO = GLTriVAO = 0;
@@ -1849,6 +2005,7 @@ static void RT_KillGL(void)
  GLPackPBOSize = 0;
  GLFBOFB[0] = GLFBOFB[1] = GLTexFB[0] = GLTexFB[1] = 0;
  GLUpFBO = GLUpTex = 0;
+ GLColorsTex = 0;
  GLProg = GLVBO = GLVAO = GLFBO = GLTex = GLBgTex = GLVRAMTex = GLCLUTTex = 0;
 
  vdp1_glctx_destroy(GLCtx);
@@ -1902,6 +2059,12 @@ typedef struct
  bool eos;
  bool mblend;	/* Mesh drawn half-transparent (mesh_blend): reads one copy of the framebuffer, made before the primitive. */
  uint8_t cat;
+
+ bool exact_w, exact_h;	/* Enlarged, but not zoomed by the game in the direction of the pattern's rows, or columns: use BlockSteps(). */
+
+ /* sprite_filter; see RT_SetupFilter(). */
+ bool blocks;	/* exact_w and exact_h, so texels come out as exact blocks, which get marked CAT_BLOCKS. */
+ int16_t fsize, frow, frowpos;	/* Filtered as it's drawn: IN_FSIZE, IN_FROW and IN_FROWPOS, the last two for the next line.  Otherwise 0. */
 } RPrim;
 
 static INLINE bool RT_TexelIsEndCode(const unsigned cm, const uint32_t base, const uint32_t t)
@@ -1990,6 +2153,26 @@ static void RT_RMWLine(const line_vertex* p0, const line_vertex* p1)
   RT_CopyBg(HWR_MIN(ax, bx) - 1, HWR_MIN(ay, by) - 1, HWR_MAX(ax, bx) + 1, HWR_MAX(ay, by) + 1);
   RMW.full_valid = false;	/* Whatever comes next has to flush this line, and make a new copy. */
  }
+}
+
+/*
+ * Sets a stepper up to go from tstart to tend with a step of sf every Scale
+ * pixels (or lines), for sprites that aren't zoomed (in that direction).
+ * At the enlarged size, the VDP1's own rule gives the first and last texel
+ * half the room of the others (as it does for any enlarged sprite), so that
+ * texels don't line up with the original pixels, and are not all the same
+ * size: 3, 4 or 5 pixels at 4x.
+ *
+ * (Everything is doubled so that error is where the middle of a pixel is,
+ * for the sprite filter.)
+ */
+static INLINE void BlockSteps(VileTex* t, const int32_t tstart, const int32_t tend, const int32_t sf)
+{
+ t->t = tstart * sf;
+ t->tinc = (tend >= tstart) ? sf : -sf;
+ t->error = 1 - 2 * (int32_t)Scale;
+ t->error_inc = 2;
+ t->error_adj = 2 * Scale;
 }
 
 /*
@@ -2112,7 +2295,7 @@ static bool RT_AddLine(const RPrim* pr, line_vertex p0, line_vertex p1, const bo
  rec[IN_TEADJ] = 0;
  rec[IN_NSTOP] = 0x7FFF;
  rec[IN_FLAGS] = (aa ? INF_AA : 0) | (textured ? INF_TEXTURED : 0);
- rec[IN_CAT] = pr->cat;
+ rec[IN_CAT] = pr->cat | (pr->blocks ? CAT_BLOCKS : 0);
  rec[IN_SCX] = c_scx;
  rec[IN_SCY] = c_scy;
  rec[IN_TEXLO] = tex_base & 0x1FF;
@@ -2122,7 +2305,7 @@ static bool RT_AddLine(const RPrim* pr, line_vertex p0, line_vertex p1, const bo
  rec[IN_UX1] = c_ux1;
  rec[IN_UY1] = c_uy1;
  rec[IN_PRIM] = (int16_t)CurPrimSerial;
- rec[IN_PAD0] = rec[IN_PAD1] = rec[IN_PAD2] = 0;
+ rec[IN_FSIZE] = rec[IN_FROW] = rec[IN_FROWPOS] = 0;
 
  if(textured)
  {
@@ -2134,6 +2317,16 @@ static bool RT_AddLine(const RPrim* pr, line_vertex p0, line_vertex p1, const bo
    VileTex_Setup(&t, max_adx_ady + 1, p0.t >> 1, p1.t >> 1, 2, pr->eos);
   else
    VileTex_Setup(&t, max_adx_ady + 1, p0.t, p1.t, 1, 0);
+
+  if(pr->exact_w)
+   BlockSteps(&t, p0.t, p1.t, 1);
+
+  if(!hss)
+  {
+   rec[IN_FSIZE] = pr->fsize;
+   rec[IN_FROW] = pr->frow;
+   rec[IN_FROWPOS] = pr->frowpos;
+  }
 
   if(cm == 1)
   {
@@ -2197,51 +2390,113 @@ static bool RT_AddLine(const RPrim* pr, line_vertex p0, line_vertex p1, const bo
  return clipped;
 }
 
+/* Whether two vertices are really in the same column (xy 0) or row (xy 1). */
+static INLINE bool SameCoord(const int32_t (*v)[2], const int32_t (*f)[2], const unsigned a, const unsigned b, const unsigned xy)
+{
+ return v[a][xy] == v[b][xy] && abs(f[a][xy] - f[b][xy]) <= (SUBPIX_ONE / 64);
+}
+
+/*
+ * subpixel: where in their original pixels the vertices are, in units of
+ * 1/SUBPIX_ONE pixel.
+ *
+ * frac: what the game rounded away from each coordinate, or SUBPIX_UNKNOWN;
+ * see SUBPIX_GetVRAM().  Most games round down, so that on average it's half
+ * a pixel, which is also what the middle of a pixel's block amounts to;
+ * that's what's used where nothing is known.
+ *
+ * Returns 1 or 2 if it's a rectangle with horizontal and vertical sides: 1
+ * if the first side (A to B) is horizontal, 2 if it's vertical.  Otherwise
+ * 0.
+ */
+static unsigned VertexFractions(const unsigned type, const int32_t (*v)[2], const int16_t* const frac, int32_t (*f)[2])
+{
+ const int32_t (*const cf)[2] = (const int32_t (*)[2])f;
+ bool any = false;
+ unsigned i;
+
+ for(i = 0; i < 8; i++)
+  any |= (frac[i] != SUBPIX_UNKNOWN && frac[i] != 0);
+
+ /* If all there is is whole numbers, they weren't calculated in fractions
+    of a pixel to begin with. */
+ for(i = 0; i < 8; i++)
+  f[i >> 1][i & 1] = (any && frac[i] != SUBPIX_UNKNOWN) ? frac[i] : (SUBPIX_ONE / 2);
+
+ if(type > 0x4)
+  return 0;
+
+ /* If two vertices are in the same column or row, they have to stay there. */
+ if(SameCoord(v, cf, 0, 1, 1) && SameCoord(v, cf, 2, 3, 1) && SameCoord(v, cf, 0, 3, 0) && SameCoord(v, cf, 1, 2, 0))
+ {
+  f[1][1] = f[0][1];
+  f[3][1] = f[2][1];
+  f[3][0] = f[0][0];
+  f[2][0] = f[1][0];
+  return 1;
+ }
+
+ if(SameCoord(v, cf, 0, 1, 0) && SameCoord(v, cf, 2, 3, 0) && SameCoord(v, cf, 0, 3, 1) && SameCoord(v, cf, 1, 2, 1))
+ {
+  f[1][0] = f[0][0];
+  f[3][0] = f[2][0];
+  f[3][1] = f[0][1];
+  f[2][1] = f[1][1];
+  return 2;
+ }
+
+ return 0;
+}
+
+/* f * S / SUBPIX_ONE, rounded down (also for a negative f). */
+static INLINE int32_t ScaleFraction(const int32_t f)
+{
+ return (int32_t)((f * (int32_t)Scale + 16 * SUBPIX_ONE * 8) / SUBPIX_ONE) - 16 * 8;
+}
+
 /*
  * Vertices in framebuffer pixels at scale above 1.  A pixel of the
  * original becomes a block of Scale x Scale pixels, so something that
  * covered columns x0 through x1 has to cover Scale * x0 through
  * Scale * x1 + (Scale - 1).  That's done for primitives that are
  * rectangles with horizontal and vertical sides (or else 2D games would
- * have gaps between their tiles); the vertices of anything else are just
- * moved to the middle of their blocks, so that primitives that share
- * vertices keep sharing them.
+ * have gaps between their tiles), and the rectangle as a whole is moved by
+ * its fraction; the vertices of anything else are just moved to where they
+ * are in their blocks (the middle, if that isn't known), so that
+ * primitives that share vertices keep sharing them.
+ *
+ * rect, f: from VertexFractions().
  */
-static void ScaleVerts(const unsigned type, const unsigned n, int32_t (*v)[2])
+static void ScaleVerts(const unsigned rect, int32_t (*v)[2], const int32_t (*f)[2])
 {
  const int32_t S = Scale;
  unsigned i;
 
- if(type <= 0x4 && n == 4)
+ if(rect)
  {
-  const bool ra = (v[0][1] == v[1][1] && v[2][1] == v[3][1] && v[0][0] == v[3][0] && v[1][0] == v[2][0]);
-  const bool rb = (v[0][0] == v[1][0] && v[2][0] == v[3][0] && v[0][1] == v[3][1] && v[1][1] == v[2][1]);
+  const bool ra = (rect == 1);
+  /* Which vertices are on the far side, per axis; a bit per vertex. */
+  unsigned side_x = ra ? 0x6 : 0xC;
+  unsigned side_y = ra ? 0xC : 0x6;
 
-  if(ra || rb)
+  if(ra ? (v[0][0] > v[1][0]) : (v[0][0] > v[2][0]))
+   side_x ^= 0xF;
+
+  if(ra ? (v[0][1] > v[2][1]) : (v[0][1] > v[1][1]))
+   side_y ^= 0xF;
+
+  for(i = 0; i < 4; i++)
   {
-   /* Which vertices are on the far side, per axis; a bit per vertex. */
-   unsigned side_x = ra ? 0x6 : 0xC;
-   unsigned side_y = ra ? 0xC : 0x6;
-
-   if(ra ? (v[0][0] > v[1][0]) : (v[0][0] > v[2][0]))
-    side_x ^= 0xF;
-
-   if(ra ? (v[0][1] > v[2][1]) : (v[0][1] > v[1][1]))
-    side_y ^= 0xF;
-
-   for(i = 0; i < 4; i++)
-   {
-    v[i][0] = v[i][0] * S + (((side_x >> i) & 1) ? (S - 1) : 0);
-    v[i][1] = v[i][1] * S + (((side_y >> i) & 1) ? (S - 1) : 0);
-   }
-   return;
+   v[i][0] = v[i][0] * S + ScaleFraction(f[i][0] - SUBPIX_ONE / 2) + (((side_x >> i) & 1) ? (S - 1) : 0);
+   v[i][1] = v[i][1] * S + ScaleFraction(f[i][1] - SUBPIX_ONE / 2) + (((side_y >> i) & 1) ? (S - 1) : 0);
   }
+  return;
  }
 
- for(i = 0; i < n; i++)
+ for(i = 0; i < 4; i++)
  {
-  v[i][0] = v[i][0] * S + (S >> 1);
-  v[i][1] = v[i][1] * S + (S >> 1);
+  v[i][0] = v[i][0] * S + ScaleFraction(f[i][0]);
+  v[i][1] = v[i][1] * S + ScaleFraction(f[i][1]);
  }
 }
 
@@ -2342,16 +2597,23 @@ static bool RT_TexHasEndCodePairs(const unsigned cm, const uint32_t tex_base, co
 
 /*
  * Adds a sprite or polygon as triangles, if it can be.  p: Gouraud values
- * at the vertices (in .g); ov: original vertices.
+ * at the vertices (in .g); ov: original vertices; rect, f: from
+ * VertexFractions().
  */
-static bool RT_AddTriQuad(const RPrim* pr, const uint16_t* cmd, const line_vertex* p, const int32_t (*ov)[2], const uint32_t tex_base, const int32_t dmax1, const bool textured, const uint16_t* vp, const uint16_t* const ve)
+static bool RT_AddTriQuad(const RPrim* pr, const uint16_t* cmd, const line_vertex* p, const int32_t (*ov)[2], const unsigned rect, const int32_t (*f)[2], const uint32_t tex_base, const int32_t dmax1, const bool textured, const uint16_t* vp, const uint16_t* const ve)
 {
  const uint16_t mode = pr->mode;
  const unsigned cm = (mode >> 3) & 0x7;
  const uint32_t w = ((cmd[0x5] >> 8) & 0x3F) << 3;
  const uint32_t h = cmd[0x5] & 0xFF;
  const int32_t S = Scale;
- unsigned shape, i;
+ /* Vertices relative to the centres of their original pixels, and their
+    positions, in units of 1/256 pixel. */
+ int32_t fo[4][2];
+ int32_t fv[4][2];
+ int64_t area2 = 0;
+ bool exact = false;
+ unsigned shape, i, xy;
  int16_t* rec;
 
  if((pr->cat & CAT_RMW) || pr->mblend)
@@ -2389,7 +2651,20 @@ static bool RT_AddTriQuad(const RPrim* pr, const uint16_t* cmd, const line_verte
   }
  }
 
- if((shape = QuadShape(ov)))
+ for(i = 0; i < 4; i++)
+ {
+  for(xy = 0; xy < 2; xy++)
+  {
+   fo[i][xy] = ((f[i][xy] + 16 * SUBPIX_ONE - SUBPIX_ONE / 2) >> 4) - SUBPIX_ONE;	/* Rounded down. */
+   fv[i][xy] = (ov[i][xy] * 256) + fo[i][xy];
+   exact |= (!rect && fo[i][xy]);
+  }
+ }
+
+ for(i = 0; i < 4; i++)
+  area2 += (int64_t)fv[i][0] * fv[(i + 1) & 3][1] - (int64_t)fv[(i + 1) & 3][0] * fv[i][1];
+
+ if((shape = QuadShape((const int32_t (*)[2])fv)))
  {
   PassTriRejects[3 + shape]++;
   return false;
@@ -2405,12 +2680,14 @@ static bool RT_AddTriQuad(const RPrim* pr, const uint16_t* cmd, const line_verte
  {
   rec[TI_X0 + (i << 1)] = ov[i][0];
   rec[TI_Y0 + (i << 1)] = ov[i][1];
+  rec[TI_FX0 + (i << 1)] = fo[i][0];
+  rec[TI_FY0 + (i << 1)] = fo[i][1];
   rec[TI_G0 + i] = (int16_t)p[i].g;
  }
 
  rec[TI_MODE] = (int16_t)mode;
  rec[TI_COLOR] = (int16_t)pr->color;
- rec[TI_CAT] = pr->cat;
+ rec[TI_CAT] = pr->cat | (pr->blocks ? CAT_BLOCKS : 0);
  rec[TI_PRIM] = (int16_t)CurPrimSerial;
  rec[TI_TEXLO] = tex_base & 0x1FF;
  rec[TI_TEXHI] = (tex_base >> 9) & 0x1FF;
@@ -2422,13 +2699,85 @@ static bool RT_AddTriQuad(const RPrim* pr, const uint16_t* cmd, const line_verte
  rec[TI_UY1] = (pr->uy1 & 0x3FF) * S + (S - 1);
  rec[TI_SCX] = (pr->scx & 0x3FF) * S + (S - 1);
  rec[TI_SCY] = (pr->scy & 0x3FF) * S + (S - 1);
- rec[TI_FLAGS] = (textured ? TIF_TEXTURED : 0) | (((cmd[0] >> 4) & 0x1) ? TIF_HINV : 0) | (((cmd[0] >> 5) & 0x1) ? TIF_VINV : 0) | ((mode & 0x1000) ? TIF_HSS : 0) | (pr->eos ? TIF_EOS : 0);
+ rec[TI_FLAGS] = (textured ? TIF_TEXTURED : 0) | (((cmd[0] >> 4) & 0x1) ? TIF_HINV : 0) | (((cmd[0] >> 5) & 0x1) ? TIF_VINV : 0) | ((mode & 0x1000) ? TIF_HSS : 0) | (pr->eos ? TIF_EOS : 0) |
+	((area2 < 0) ? TIF_CCW : 0) | (exact ? TIF_EXACT : 0) | (pr->fsize ? TIF_FILTER : 0);
  rec[TI_DMAX] = dmax1;
 
  TriCount++;
  PassTriPrims++;
 
  return true;
+}
+
+/*
+ * Finds out in which directions an enlarged sprite has one texel for each
+ * original pixel (see BlockSteps()).  ov: original vertices; rect, f: from
+ * VertexFractions().
+ */
+static void RT_SetupExact(RPrim* pr, const uint16_t* cmd, const int32_t (*ov)[2], const unsigned rect, const int32_t (*f)[2])
+{
+ const int32_t w = ((cmd[0x5] >> 8) & 0x3F) << 3;
+ const int32_t h = cmd[0x5] & 0xFF;
+ const unsigned wa = (rect == 1) ? 0 : 1;	/* Axis that the rows of the pattern are along. */
+ unsigned i;
+
+ if(!rect)
+  return;
+
+ for(i = 0; i < 4; i++)
+ {
+  if(f[i][0] != SUBPIX_ONE / 2 || f[i][1] != SUBPIX_ONE / 2)	/* Not where the command has it. */
+   return;
+ }
+
+ pr->exact_w = (abs(ov[1][wa] - ov[0][wa]) == (w - 1));
+ pr->exact_h = (abs(ov[3][!wa] - ov[0][!wa]) == (h - 1));
+}
+
+/* Pixels in a line from vertex a to vertex b. */
+static INLINE int32_t EdgeLen(const int32_t (*v)[2], const unsigned a, const unsigned b)
+{
+ const int32_t adx = abs(v[a][0] - v[b][0]);
+ const int32_t ady = abs(v[a][1] - v[b][1]);
+
+ return HWR_MAX(adx, ady) + 1;
+}
+
+/*
+ * sprite_filter: decides how a sprite is going to be filtered (see
+ * shaders/vdp1_hwr_filter.glsl), after RT_SetupExact().  v: enlarged
+ * vertices.
+ */
+static void RT_SetupFilter(RPrim* pr, const uint16_t* cmd, const int32_t (*v)[2], const uint32_t tex_base)
+{
+ const unsigned cm = (pr->mode >> 3) & 0x7;
+ const int32_t w = ((cmd[0x5] >> 8) & 0x3F) << 3;
+ const int32_t h = cmd[0x5] & 0xFF;
+ int32_t lw, lh;
+
+ if(!w || !h || cm >= 6)
+  return;
+
+ pr->blocks = pr->exact_w && pr->exact_h;
+
+ if(pr->blocks)
+  return;
+
+ /* There's nothing to smooth unless texels come out larger than one pixel,
+    and where some are left out, those next to each other in the pattern
+    aren't on the screen. */
+ lw = HWR_MAX(EdgeLen(v, 0, 1), EdgeLen(v, 3, 2));
+ lh = HWR_MAX(EdgeLen(v, 0, 3), EdgeLen(v, 1, 2));
+
+ if(lw < w || lh < h || (lw == w && lh == h))
+  return;
+
+ /* What comes after the second end code in a row isn't part of the sprite,
+    but the filter wouldn't know. */
+ if(!(pr->mode & 0x80) && RT_TexHasEndCodePairs(cm, tex_base, w, h))
+  return;
+
+ pr->fsize = (w >> 3) | (h << 6);
 }
 
 /*
@@ -2466,12 +2815,23 @@ static void RT_AddQuad(RPrim* pr, const uint16_t* r, const uint16_t** vpp, const
  {
   int32_t v[4][2];
   int32_t ov[4][2];
+  int32_t f[4][2];
   line_vertex p[4];
-  unsigned i;
+  unsigned rect, i;
 
   ComputeVerts(cmd, (int16_t)r[PR_LX], (int16_t)r[PR_LY], v);
   memcpy(ov, v, sizeof(v));
-  ScaleVerts(cmd[0] & 0x7, 4, v);
+
+  rect = VertexFractions(cmd[0] & 0x7, (const int32_t (*)[2])v, (const int16_t*)&r[PR_FRAC], f);
+  ScaleVerts(rect, v, (const int32_t (*)[2])f);
+
+  if(textured)
+  {
+   RT_SetupExact(pr, cmd, (const int32_t (*)[2])ov, rect, (const int32_t (*)[2])f);
+
+   if(SpriteFilter)
+    RT_SetupFilter(pr, cmd, (const int32_t (*)[2])v, tex_base);
+  }
 
   for(i = 0; i < 4; i++)
   {
@@ -2502,7 +2862,7 @@ static void RT_AddQuad(RPrim* pr, const uint16_t* r, const uint16_t** vpp, const
    p[2].g = Gourauder_Current(&t1.g);
   }
 
-  if(Triangles && RT_AddTriQuad(pr, cmd, p, (const int32_t (*)[2])ov, tex_base, dmax1, textured, vp, ve))
+  if(Triangles && RT_AddTriQuad(pr, cmd, p, (const int32_t (*)[2])ov, rect, (const int32_t (*)[2])f, tex_base, dmax1, textured, vp, ve))
    return;
 
   dmax =               abs(p[3].x - p[0].x);
@@ -2524,6 +2884,9 @@ static void RT_AddQuad(RPrim* pr, const uint16_t* r, const uint16_t** vpp, const
    tv[1 ^ v_inv] = h ? (h - 1) : 0;
 
    VileTex_Setup(&big_t, dmax + 1, tv[0], tv[1], w >> VDP1_spr_w_shift_tab[cm], 0);
+
+   if(pr->exact_h)
+    BlockSteps(&big_t, tv[0], tv[1], w >> VDP1_spr_w_shift_tab[cm]);
   }
  }
 
@@ -2572,7 +2935,28 @@ static void RT_AddQuad(RPrim* pr, const uint16_t* r, const uint16_t** vpp, const
   }
 
   if(textured)
-   line_tex_base = tex_base + VileTex_PreStep(&big_t);
+  {
+   const int32_t row_offs = VileTex_PreStep(&big_t);
+
+   line_tex_base = tex_base + row_offs;
+
+   if(pr->fsize)
+   {
+    /* As in the fragment shader: how far it is from the step to this row
+       to the step to the next one. */
+    const int32_t adj = big_t.error_adj;
+    int64_t pos = 128;
+
+    if(adj > 0)
+    {
+     pos = (int64_t)256 * (big_t.error - big_t.error_inc + adj) / adj;
+     pos = HWR_MIN(256, HWR_MAX(0, pos));
+    }
+
+    pr->frow = row_offs / abs(big_t.tinc);
+    pr->frowpos = (int16_t)((big_t.tinc >= 0) ? pos : (256 - pos));
+   }
+  }
 
   if((pr->cat & CAT_RMW) && !pr->mblend)
    RT_RMWLine(&lp[0], &lp[1]);
@@ -2603,7 +2987,10 @@ static void RT_AddLines(const RPrim* pr, const uint16_t* r)
  const uint32_t num_lines = (cmd[0] & 0x1) ? 4 : 1;
  const int32_t lx = (int16_t)r[PR_LX];
  const int32_t ly = (int16_t)r[PR_LY];
+ int32_t f[4][2];
  uint32_t iter;
+
+ VertexFractions(cmd[0] & 0x7, NULL, (const int16_t*)&r[PR_FRAC], f);
 
  for(iter = 0; iter < num_lines; iter++)
  {
@@ -2626,17 +3013,22 @@ static void RT_AddLines(const RPrim* pr, const uint16_t* r)
   {
    /*
     * As many lines side by side as it takes to cover the blocks of pixels
-    * that the pixels of the original line have become.
+    * that the pixels of the original line have become.  Moved by how far
+    * the vertices are from the middle of their pixels.
     */
-   line_vertex base[2];
+   int32_t base[2][2];
    const int32_t S = Scale;
    int32_t dx, dy, dmaj, j;
    bool ymaj;
 
-   base[0] = lp[0];
-   base[1] = lp[1];
-   dx = base[1].x - base[0].x;
-   dy = base[1].y - base[0].y;
+   for(j = 0; j < 2; j++)
+   {
+    base[j][0] = lp[j].x * S + ScaleFraction(f[(iter + j) & 3][0] - SUBPIX_ONE / 2);
+    base[j][1] = lp[j].y * S + ScaleFraction(f[(iter + j) & 3][1] - SUBPIX_ONE / 2);
+   }
+
+   dx = base[1][0] - base[0][0];
+   dy = base[1][1] - base[0][1];
    ymaj = (abs(dy) > abs(dx));
    dmaj = ymaj ? dy : dx;
 
@@ -2647,8 +3039,8 @@ static void RT_AddLines(const RPrim* pr, const uint16_t* r)
     for(i = 0; i < 2; i++)
     {
      const bool low_end = (dmaj >= 0) ? (i == 0) : (i == 1);
-     const int32_t maj = (ymaj ? base[i].y : base[i].x) * S + (low_end ? 0 : (S - 1));
-     const int32_t mnr = (ymaj ? base[i].x : base[i].y) * S + j;
+     const int32_t maj = base[i][ymaj] + (low_end ? 0 : (S - 1));
+     const int32_t mnr = base[i][!ymaj] + j;
 
      lp[i].x = ymaj ? mnr : maj;
      lp[i].y = ymaj ? maj : mnr;
@@ -2692,6 +3084,8 @@ static void RT_AddPrim(const uint16_t* r, const uint16_t** vpp, const uint16_t* 
  msb_on = (bool)(pr.mode & 0x8000);
  rmw = msb_on || (pr.mode & 0x1);
 
+ pr.exact_w = pr.exact_h = pr.blocks = false;
+ pr.fsize = pr.frow = pr.frowpos = 0;
  pr.mblend = MeshBlend && (pr.mode & 0x8100) == 0x100;
  pr.cat = CAT_GPU | type;
 
@@ -2720,7 +3114,18 @@ static void RT_AddPrim(const uint16_t* r, const uint16_t** vpp, const uint16_t* 
   int32_t v[4][2];
   const unsigned n = ComputeVerts(cmd, (int16_t)r[PR_LX], (int16_t)r[PR_LY], v);
   int32_t x0 = 0x7FFFFFFF, y0 = 0x7FFFFFFF, x1 = -0x7FFFFFFF, y1 = -0x7FFFFFFF;
+  int32_t margin = 0;
   unsigned i;
+
+  /* How far the vertices are from where the command has them, rounded up. */
+  for(i = 0; i < 8; i++)
+  {
+   const int32_t fr = (int16_t)r[PR_FRAC + i];
+
+   if(fr != SUBPIX_UNKNOWN)
+    margin = HWR_MAX(margin, (abs(fr) + SUBPIX_ONE - 1) / SUBPIX_ONE);
+  }
+  margin++;
 
   for(i = 0; i < n; i++)
   {
@@ -2733,10 +3138,10 @@ static void RT_AddPrim(const uint16_t* r, const uint16_t** vpp, const uint16_t* 
   /* See RT_RMWLine(). */
   RT_Flush();
   RMW.full_valid = false;
-  RMW.x0 = (x0 - 1) * (int32_t)Scale;
-  RMW.y0 = (y0 - 1) * (int32_t)Scale;
-  RMW.x1 = (x1 + 2) * (int32_t)Scale - 1;
-  RMW.y1 = (y1 + 2) * (int32_t)Scale - 1;
+  RMW.x0 = (x0 - margin) * (int32_t)Scale;
+  RMW.y0 = (y0 - margin) * (int32_t)Scale;
+  RMW.x1 = (x1 + 1 + margin) * (int32_t)Scale - 1;
+  RMW.y1 = (y1 + 1 + margin) * (int32_t)Scale - 1;
 
   /* A mesh drawn half-transparent reads the framebuffer as it was before
      the primitive, for all of its lines. */
@@ -2988,6 +3393,118 @@ static void RT_ApplyVRAM(const uint16_t* p)
  }
 }
 
+/* A colour, 8 bits per component, as the sprite filter compares them: luma,
+   colour differences (+ 128), and 1 in the highest byte. */
+static uint32_t FilterYUV(const int32_t r, const int32_t g, const int32_t b)
+{
+ const uint32_t y = (19595 * r + 38470 * g + 7471 * b + 32768) >> 16;
+ const uint32_t u = (-11076 * r - 21692 * g + 32768 * b + 128 * 65536 + 32767) >> 16;
+ const uint32_t v = (32768 * r - 27460 * g - 5308 * b + 128 * 65536 + 32767) >> 16;
+
+ return y | (u << 8) | (v << 16) | (1U << 24);
+}
+
+static uint32_t FilterYUV15(const uint32_t c)
+{
+ return FilterYUV((c & 0x1F) << 3, ((c >> 5) & 0x1F) << 3, ((c >> 10) & 0x1F) << 3);
+}
+
+/*
+ * Works out what colour each of the 65536 framebuffer words is displayed
+ * as, for the sprite filter to tell edges by; see T_DrawSpriteData_BODY in
+ * vdp2_render.c.  p: a struct VDP2_SpriteColorState.  Anything drawn so far
+ * must have been flushed.
+ *
+ * Bytes: luma, colour differences (+ 128), and the kind of word: 0 if
+ * there's nothing to see, 1 for a colour, 2 for a shadow on what's
+ * underneath.  The others are 0 unless it's a colour.
+ */
+static void RT_SetColors(const uint16_t* p)
+{
+ /* Priority number, whether the highest bit is a shadow (or sprite window)
+    bit, dot colour; by sprite type. */
+ static const struct { uint8_t pr_shift, pr_mask; uint8_t sd; uint16_t dc_mask; } types[0x10] =
+ {
+  { 14, 0x3, 0, 0x7FF }, { 13, 0x7, 0, 0x7FF }, { 14, 0x1, 1, 0x7FF }, { 13, 0x3, 1, 0x7FF },
+  { 13, 0x3, 1, 0x3FF }, { 12, 0x7, 1, 0x7FF }, { 12, 0x7, 1, 0x3FF }, { 12, 0x7, 1, 0x1FF },
+  {  7, 0x1, 0, 0x07F }, {  7, 0x1, 0, 0x03F }, {  6, 0x3, 0, 0x03F }, {  0, 0x0, 0, 0x03F },
+  {  7, 0x1, 0, 0x0FF }, {  7, 0x1, 0, 0x0FF }, {  6, 0x3, 0, 0x0FF }, {  0, 0x0, 0, 0x0FF }
+ };
+ static uint32_t pal[2][2048];	/* [1]: darkened by the sprite's own shadow bit */
+ const uint32_t shadow = 2U << 24;
+ const struct VDP2_SpriteColorState* const s = &ColorsState;
+ unsigned type, cao, dc_mask, i, w;
+ bool win, rgb_mode;
+ bool vis[8];
+
+ if(ColorsValid && !memcmp(p, &ColorsState, sizeof(ColorsState)))
+  return;
+
+ memcpy(&ColorsState, p, sizeof(ColorsState));
+ ColorsValid = true;
+
+ type = s->spctl & 0xF;
+ win = (bool)(s->spctl & 0x10);
+ rgb_mode = (bool)(s->spctl & 0x20);
+ cao = ((s->craofb >> 4) & 0x7) << 8;
+ dc_mask = types[type].dc_mask;
+
+ for(i = 0; i < 2048; i++)
+ {
+  if(s->cram_mode >= 2)
+  {
+   const uint16_t hi = s->cram[i & 0x3FF];
+   const uint16_t lo = s->cram[0x400 | (i & 0x3FF)];
+
+   pal[0][i] = FilterYUV(lo & 0xFF, lo >> 8, hi & 0xFF);
+   pal[1][i] = FilterYUV((lo & 0xFF) >> 1, lo >> 9, (hi & 0xFF) >> 1);
+  }
+  else
+  {
+   pal[0][i] = FilterYUV15(s->cram[i]);
+   pal[1][i] = FilterYUV15((s->cram[i] >> 1) & 0x3DEF);
+  }
+ }
+
+ for(i = 0; i < 8; i++)
+  vis[i] = (bool)((s->pris[i >> 1] >> ((i & 1) << 3)) & 0x7);
+
+ for(w = 0; w < 0x10000; w++)
+ {
+  uint32_t c;
+
+  if(rgb_mode && (w & 0x8000))
+  {
+   const bool tp = (type & 0x8) ? !(w & 0xFF) : (win && type >= 0x2 && !(w & 0x7FFF));
+
+   c = (tp || !vis[0]) ? 0 : FilterYUV15(w);
+  }
+  else
+  {
+   const unsigned src = (type & 0x8) ? (w & 0xFF) : w;
+   const unsigned dc = src & dc_mask;
+   const bool sd = types[type].sd && (src & 0x8000);
+
+   if(!src || !vis[(src >> types[type].pr_shift) & types[type].pr_mask])
+    c = 0;
+   else if(dc == (dc_mask & ~1U))
+    c = shadow;
+   else if(sd && !(src & 0x7FFF))
+    c = (!win && (s->sdctl & 0x100)) ? shadow : 0;
+   else
+    c = pal[sd && !win][(cao + dc) & 0x7FF];
+  }
+
+  ColorsBuf[w][0] = c & 0xFF;
+  ColorsBuf[w][1] = (c >> 8) & 0xFF;
+  ColorsBuf[w][2] = (c >> 16) & 0xFF;
+  ColorsBuf[w][3] = c >> 24;
+ }
+
+ glActiveTexture(HGL_TEXTURE0 + TU_COLORS);
+ glTexSubImage2D(HGL_TEXTURE_2D, 0, 0, 0, 256, 256, HGL_RGBA_INTEGER, HGL_UNSIGNED_BYTE, ColorsBuf);
+}
+
 /* One slot: a whole pass, a piece of one, or an output copy request. */
 static void RT_RenderPass(const uint16_t* p, const size_t len)
 {
@@ -3081,6 +3598,12 @@ static void RT_RenderPass(const uint16_t* p, const size_t len)
    case OP_PRESENT:
 	RT_Present(p[0], p[1] | ((uint32_t)p[2] << 16));
 	p += 3;
+	break;
+
+   case OP_COLORS:
+	RT_Flush();
+	RT_SetColors(p);
+	p += ColorStateWords;
 	break;
 
    case OP_VRAM:
@@ -3193,7 +3716,7 @@ static void RThreadEntry(void* data)
  *
  *
  */
-void VDP1_HWR_Init(const unsigned renderer, const unsigned scale, const bool fill_gaps, const bool triangles, const bool mesh_blend)
+void VDP1_HWR_Init(const unsigned renderer, const unsigned scale, const bool fill_gaps, const bool triangles, const bool mesh_blend, const bool subpixel, const bool sprite_filter)
 {
  unsigned i;
 
@@ -3210,9 +3733,10 @@ void VDP1_HWR_Init(const unsigned renderer, const unsigned scale, const bool fil
  }
 
  Scale = HWR_MIN(8, HWR_MAX(1, scale));
- FillGaps = fill_gaps;
+ FillGaps = fill_gaps ? FILL_ALL : (subpixel ? FILL_UNDRAWN : FILL_NONE);
  Triangles = (Scale > 1) && triangles;
  MeshBlend = (Scale > 1) && mesh_blend;
+ SpriteFilter = (Scale > 1) && sprite_filter;
  PresentRowWords = 352 * Scale + (MeshBlend ? 352 * Scale / 16 : 0);
 
  ProdPush = 0;
@@ -3300,7 +3824,8 @@ void VDP1_HWR_Init(const unsigned renderer, const unsigned scale, const bool fil
 
  log_cb(RETRO_LOG_INFO, "VDP1 hardware renderer: OpenGL (%s)\n", RTInfo);
  if(Scale > 1)
-  log_cb(RETRO_LOG_INFO, " Drawing at %ux for display%s%s%s.\n", Scale, FillGaps ? ", filling gaps" : "", Triangles ? ", triangles" : "", MeshBlend ? ", mesh blended" : "");
+  log_cb(RETRO_LOG_INFO, " Drawing at %ux for display%s%s%s%s%s.\n", Scale, (FillGaps == FILL_ALL) ? ", filling gaps" : "", Triangles ? ", triangles" : "", MeshBlend ? ", mesh blended" : "",
+	subpixel ? ", sub-pixel corners" : "", SpriteFilter ? ", sprites filtered" : "");
  else
   log_cb(RETRO_LOG_INFO, " Comparison against the software renderer only; displayed output is unaffected.\n");
  if(ForceModes)

@@ -18,6 +18,9 @@ flat in ivec3 vGinc;
 flat in ivec3 vGadj;
 flat in ivec3 vGe0;
 flat in int vSerial;
+#ifdef SPRITE_FILTER
+flat in ivec4 vF;
+#endif
 // Framebuffer word, category of the primitive, number of the line within the pass(for debugging), and epoch.  These go into
 // one render target on purpose: with separate targets, an Intel driver was seen to end up with the value of one line
 // in one target and of another line in the other target, where two consecutive lines drew the same pixel.
@@ -48,6 +51,51 @@ int gapply(int pix, int g)
 
  return (pix & 0x8000) | r | (gr << 5) | (b << 10);
 }
+
+#ifdef SPRITE_FILTER
+int fcol;	// Column of the current texel(its row is vF.z).
+
+bool FAllowed(ivec2 o)
+{
+ return true;
+}
+
+// Same as in main(), except that end codes don't end anything(sprites where they would aren't filtered).
+uint FWord(ivec2 o)
+{
+ int cm = (vM.x >> 3) & 7;
+ bool ecd = (vM.x & 0x80) != 0;
+ bool spd = (vM.x & 0x40) != 0;
+ int t = clamp(fcol + o.x, 0, vF.x - 1);
+ int base = vL2.w + (clamp(vF.z + o.y, 0, vF.y - 1) - vF.z) * (vF.x >> ((cm <= 1) ? 2 : ((cm <= 4) ? 1 : 0)));
+ int c;
+
+ if(cm <= 1)
+ {
+  c = (vram(base + (t >> 2)) >> (((t & 3) ^ 3) << 2)) & 0xF;
+
+  if((!ecd && c == 0xF) || (!spd && c == 0))
+   return FNOTHING;
+
+  return (cm == 0) ? uint(c | (vM.y & 0xFFF0)) : texelFetch(uCLUT, ivec2(c, vM.y), 0).r;
+ }
+ else if(cm <= 4)
+ {
+  int m = (cm == 2) ? 0x3F : ((cm == 3) ? 0x7F : 0xFF);
+
+  c = (vram(base + (t >> 1)) >> (((t & 1) ^ 1) << 3)) & 0xFF;
+
+  if((!ecd && c == 0xFF) || (!spd && c == 0))
+   return FNOTHING;
+
+  return uint((c & m) | (vM.y & 0xFFFF & ~m));
+ }
+
+ c = vram(base + t);
+
+ return ((!ecd && (c & 0xC000) == 0x4000) || (!spd && c < 0x4000)) ? FNOTHING : uint(c);
+}
+#endif
 
 void main()
 {
@@ -141,6 +189,21 @@ void main()
   bool ecd = (mode & 0x80) != 0;
   bool spd = (mode & 0x40) != 0;
   int rtd;
+
+#ifdef SPRITE_FILTER
+  if(vF.x != 0)
+  {
+   // How far it is from the step to this texel to the step to the next one.
+   float u = (vM.z > 0) ? clamp(float(vT.z + (k - 1) * vT.w + vM.z) / float(vM.z) - float(n), 0.0, 1.0) : 0.5;
+
+   fcol = t;
+
+   ivec2 o = EdgeFilter(vec2((vT.y >= 0) ? u : (1.0 - u), float(vF.w) / 256.0));
+
+   t += o.x;
+   base += o.y * (vF.x >> ((cm <= 1) ? 2 : ((cm <= 4) ? 1 : 0)));
+  }
+#endif
 
   if(cm <= 1)
   {

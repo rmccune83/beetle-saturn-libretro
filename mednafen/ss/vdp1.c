@@ -764,7 +764,7 @@ static INLINE void DoDrawing(void)
          runs once per command even across suspends (no locals here: the
          case labels of VDP1_EAT_CLOCKS would jump past them). */
       if(MDFN_UNLIKELY(VDP1_HWR_Active))
-       VDP1_HWR_CmdBegin(CommandData);
+       VDP1_HWR_CmdBegin(CommandData, CurCommandAddr);
 
       for(;;)
       {

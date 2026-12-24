@@ -21,6 +21,9 @@ flat out ivec3 vGi;	// ...whole steps per pixel(signed)
 flat out ivec3 vGinc;	// ...error increment
 flat out ivec3 vGadj;	// ...error adjustment
 flat out ivec3 vGe0;	// ...initial error
+#ifdef SPRITE_FILTER
+flat out ivec4 vF;	// pattern to be filtered: width(0 if it isn't to be), height, row, position in the row(0...256)
+#endif
 void main()
 {
  int dx = aP.z - aP.x;
@@ -52,6 +55,9 @@ void main()
 
  // Primitive number, for the gap filling in the output pass(uSerialBase + gl_InstanceID would be the line number).
  vSerial = aX.x & 0xFFFF;
+#ifdef SPRITE_FILTER
+ vF = ivec4((aX.y & 63) << 3, (aX.y >> 6) & 255, aX.z, aX.w);
+#endif
  vP = ivec4(aP.x, aP.y, aT2.z, aT2.w);
  vL = ivec4(xmaj ? 1 : 0, ada, adb, aoff);
  vL2 = ivec4(ainc, binc, aat, (aC.z & 511) | ((aC.w & 511) << 9));

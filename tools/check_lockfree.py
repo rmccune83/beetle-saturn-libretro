@@ -91,6 +91,13 @@ with tempfile.TemporaryDirectory(prefix='saturn-tests-') as directory:
     renderer = compile_test('renderer_thread_test',
                             [p for p in objects if Path(p).name != 'vdp2_render.o'])
     run([str(renderer)], timeout=60)
+    if not args.no_threading:
+        # Again with the parts for enlarged output, for several rendering
+        # threads; the test stubs the GPU renderer.
+        renderer = compile_test('renderer_thread_test',
+                                [p for p in objects if Path(p).name != 'vdp2_render.o'],
+                                ['-DHAVE_VDP1_HWR'])
+        run([str(renderer)], timeout=60)
     uclip = compile_test('vdp1_user_clip_test',
                          [p for p in objects if Path(p).name != 'vdp1.o'])
     run([str(uclip)], timeout=60)

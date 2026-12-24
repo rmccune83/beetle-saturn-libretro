@@ -59,6 +59,7 @@ extern uint32_t IBufferCount;
 #include "cdb.h"
 #include "vdp1.h"
 #include "vdp1_hwr.h"
+#include "subpix.h"
 #include "vdp2.h"
 #include "scu.h"
 #include "cart.h"
@@ -1022,6 +1023,9 @@ static INLINE void BusRW_DB_CS3_u32_W1(const uint32_t A, uint32_t* DB)
 //
 
 #include "sh7095.inc"
+#ifdef HAVE_VDP1_HWR
+#include "subpix.inc"
+#endif
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
@@ -1178,6 +1182,64 @@ static NO_INLINE MDFN_HOT int32_t RunLoop_NoICache(EmulateSpecStruct* espec)
 
  return eff_ts;
 }
+
+#ifdef HAVE_VDP1_HWR
+/* For sub-pixel corners (subpix.inc): both CPUs on the interpreter, which
+ * the tracker is shown every instruction of.  Not the JIT, whose blocks
+ * run many.  With the instruction cache emulated, the slave is followed in
+ * SH7095_RunSlaveUntil(). */
+static NO_INLINE MDFN_HOT int32_t RunLoop_SubPix(EmulateSpecStruct* espec)
+{
+ const bool icache = NeedEmuICache;
+ sscpu_timestamp_t eff_ts = 0;
+
+ do
+ {
+  SMPC_ProcessSlaveOffOn();
+  //
+  //
+  Running = true;
+  ForceEventUpdates(eff_ts);
+  do
+  {
+   do
+   {
+    SUBPIX_Follow(0);
+
+    if(icache)
+     SH7095_Step_w0_C1(&CPU[0]);
+    else
+     SH7095_Step_w0_C0(&CPU[0]);
+    SS_DIAG_STEP(0);
+    SH7095_DMA_BusTimingKludge(&CPU[0]);
+
+    /* As in the loops above. */
+    if(icache)
+    {
+     if(!SH2_InterleaveQuantum || CPU[0].timestamp - SH2_InterleaveQuantum > CPU[1].timestamp)
+      SH7095_RunSlaveUntil(&CPU[1], CPU[0].timestamp);
+    }
+    else if(MDFN_LIKELY(CPU[0].timestamp - SH2_InterleaveQuantum > CPU[1].timestamp))
+    {
+     while(CPU[0].timestamp > CPU[1].timestamp)
+     {
+      SUBPIX_Follow(1);
+      SH7095_Step_w1_C0(&CPU[1]); SS_DIAG_STEP(1);
+     }
+    }
+
+    eff_ts = CPU[0].timestamp;
+    if(SH7095_mem_timestamp > eff_ts)
+     eff_ts = SH7095_mem_timestamp;
+    else
+     SH7095_mem_timestamp = eff_ts;
+   } while(MDFN_LIKELY(eff_ts < SS_EventCheckTS));
+  } while(MDFN_LIKELY(SS_EventCheck(eff_ts)));
+ } while(MDFN_LIKELY(Running != 0));
+
+ return eff_ts;
+}
+#endif
 
 /* JIT setup with the loop state it reads (CPU[] and SS_EventCheckTS are
  * this TU's).  The JIT exits at SS_EventCheckTS, the same deadline the C
@@ -2014,6 +2076,11 @@ void Emulate(struct EmulateSpecStruct* espec_arg)
 
  SH2_InterleaveQuantum = setting_sh2_interleave;
  SH2_FastDMAEvents = (setting_sh2_interleave != 0);
+#ifdef HAVE_VDP1_HWR
+ if (SUBPIX_Active)
+  end_ts = RunLoop_SubPix(espec);
+ else
+#endif
  if (NeedEmuICache)
   end_ts = RunLoop_ICache(espec);
  else
@@ -2111,6 +2178,7 @@ static MDFN_COLD void Cleanup(void)
 {
  CART_Kill();
 
+ SUBPIX_Kill();
  VDP1_HWR_Kill();
  VDP1_Kill();
  VDP2_Kill();
@@ -2454,7 +2522,13 @@ bool MDFN_COLD InitCommon(const unsigned cpucache_emumode, const unsigned horrib
       SMPC_Init(smpc_area, MasterClock, is_stv);
       VDP1_Init();
       VDP1_HWR_Init(setting_vdp1_renderer, setting_vdp1_scale, setting_vdp1_fill_gaps,
-            setting_vdp1_triangles, setting_vdp1_mesh_blend);
+            setting_vdp1_triangles, setting_vdp1_mesh_blend,
+            setting_vdp1_subpixel, setting_vdp1_sprite_filter);
+#ifdef HAVE_VDP1_HWR
+      /* Only the GPU renderer has a use for it, and only when what it
+       * draws is displayed. */
+      SUBPIX_Init(VDP1_HWR_Active && setting_vdp1_scale > 1 && setting_vdp1_subpixel);
+#endif
       /* The improved-mesh side buffer takes mesh pixels out of the main
        * framebuffer, which the GPU renderer has to match; its own
        * mesh_blend does that job when the picture is enlarged. */
@@ -2466,7 +2540,7 @@ bool MDFN_COLD InitCommon(const unsigned cpucache_emumode, const unsigned horrib
          Cleanup();
          return false;
       }
-      VDP2_SetGetVideoParams(&EmulatedSS, true, sls, sle, true, DoHBlend);
+      VDP2_SetGetVideoParams(&EmulatedSS, true, sls, sle, true, DoHBlend, setting_vdp2_rotation_hires, setting_vdp2_threads);
       CDB_Init();
       SOUND_Init(is_stv);
 
@@ -2543,6 +2617,7 @@ bool MDFN_COLD InitCommon(const unsigned cpucache_emumode, const unsigned horrib
 void SS_Reset(bool powering_up)
 {
  SH7095_BusLock = 0;
+ SUBPIX_Reset();
 
  if(powering_up)
  {
@@ -3162,6 +3237,7 @@ int LibRetro_StateAction(StateMem* sm, const unsigned load)
 
       SH7095_PostStateLoad(&CPU[0], load, RecordedNeedEmuICache, NeedEmuICache);
       SH7095_PostStateLoad(&CPU[1], load, RecordedNeedEmuICache, NeedEmuICache);
+      SUBPIX_Reset();
    }
 
    return 1;

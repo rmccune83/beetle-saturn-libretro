@@ -34,8 +34,11 @@
 #include "mpeg.h"
 
 #include <stdlib.h>
+#include <stddef.h>
 #ifdef HAVE_VDP1_HWR
 #include <libretro.h>
+#include <memalign.h>
+#include <features/features_cpu.h>
 #endif
 #include <retro_timers.h>
 #include <rthreads/rthreads.h>
@@ -61,12 +64,14 @@ typedef retro_atomic_int_t vdp2_atomic_u32;
 #define VDP2_ATOMIC_INIT(a, v)        retro_atomic_int_init(&(a), (int)(v))
 #define VDP2_ATOMIC_LOAD_ACQ(a)       ((uint32_t)retro_atomic_load_acquire_int(&(a)))
 #define VDP2_ATOMIC_STORE_REL(a, v)   retro_atomic_store_release_int(&(a), (int)(v))
+#define VDP2_ATOMIC_ADD(a, v)         ((uint32_t)retro_atomic_fetch_add_int(&(a), (int)(v)))
 
 #else
 typedef uint32_t vdp2_atomic_u32;
 #define VDP2_ATOMIC_INIT(a, v)        ((a) = (v))
 #define VDP2_ATOMIC_LOAD_ACQ(a)       (a)
 #define VDP2_ATOMIC_STORE_REL(a, v)   ((a) = (v))
+#define VDP2_ATOMIC_ADD(a, v)         (((a) += (v)) - (v))
 #endif
 
 /* Improved-mesh-transparency runtime flag, owned by VDP1. Read on
@@ -98,16 +103,10 @@ static uint32_t SpillRow[704];
 #define LB_W (704 * OUT_SCALE_MAX)
 static unsigned OutScale = 1;
 #ifdef HAVE_VDP1_HWR
-/* A line at its original size, on its way to being enlarged. */
-static uint32_t ScaleTmp[704];
 /* Test aid (environment variable MDFN_SS_VDP2_WIDE_BRUTE): mix every
  * output pixel of rows with enlarged sprite data, instead of copying the
  * ones the 1x line already has; the pictures must come out the same. */
 static bool WideBrute;
-/* Lines drawn with enlarged sprite rows; output pixels in them, and of
- * those, how many were mixed (the rest copied).  Render thread only. */
-static uint64_t WideLines;
-static uint64_t WidePix[2];
 #endif
 static bool PAL;
 static bool CorrectAspect;
@@ -118,16 +117,11 @@ static uint32_t NextOutLine;
 static bool Clock28M;
 static unsigned VisibleLines;
 static struct VDP2Rend_LIB LIB[256];
-static uint16_t VRAM[262144];
-static uint16_t CRAM[2048];
+static const uint16_t DummyTileNT[8 * 8 * 4 / sizeof(uint16_t)] = { 0 };
+static unsigned ProducerDeinterlaceMode = VDP2_DEINT_NORMAL;
 
-static uint8_t HRes, VRes;
-static bool BorderMode;
-static uint8_t InterlaceMode;
 enum { IM_NONE, IM_ILLEGAL, IM_SINGLE, IM_DOUBLE };
 
-static bool CRKTE;
-static uint8_t CRAM_Mode;
 enum
 {
  CRAM_MODE_RGB555_1024	= 0,
@@ -135,132 +129,24 @@ enum
  CRAM_MODE_RGB888_1024	= 2,
  CRAM_MODE_ILLEGAL	= 3
 };
-static uint8_t VRAM_Mode;
-static uint8_t RDBS_Mode;
-
-static uint8_t VCPRegs[4][8];
-static const uint16_t DummyTileNT[8 * 8 * 4 / sizeof(uint16_t)] = { 0 };
-
-/* Renderer-side deinterlace output mode.
- *
- * OFF keeps the older mirror behaviour: draw the current field and copy
- * it to the opposite row.  PROGRESSIVE renders both fields into one full-height output frame:
- * for each interlaced source line, draw field 0 to the even output row
- * and field 1 to the odd output row.  The small line-state snapshots below
- * are Beetle-specific bookkeeping so the existing DrawLine() logic can
- * be reused without porting Ymir/Kronos renderer code. */
-static unsigned ProducerDeinterlaceMode = VDP2_DEINT_NORMAL;
-static unsigned ConsumerDeinterlaceMode = VDP2_DEINT_NORMAL;
 
 typedef struct
 {
- uint32_t VCLast[2];
- uint32_t YCoordAccum[2];
- uint32_t CurXScrollIF[2];
- uint32_t CurYScrollIF[2];
- uint32_t CurLSA[2];
- uint32_t CurBackTabAddr;
- uint32_t CurLCTabAddr;
- uint16_t CurXCoordInc[2];
- uint16_t NBG23_YCounter[2];
- uint16_t CurBackColor;
- uint16_t CurLCColor;
+ uint32_t s_VCLast[2];
+ uint32_t s_YCoordAccum[2];
+ uint32_t s_CurXScrollIF[2];
+ uint32_t s_CurYScrollIF[2];
+ uint32_t s_CurLSA[2];
+ uint32_t s_CurBackTabAddr;
+ uint32_t s_CurLCTabAddr;
+ uint16_t s_CurXCoordInc[2];
+ uint16_t s_NBG23_YCounter[2];
+ uint16_t s_CurBackColor;
+ uint16_t s_CurLCColor;
  uint32_t WindowCurLineWinAddr[2];
- uint8_t MosaicVCount;
+ uint8_t s_MosaicVCount;
 } VDP2LineState;
 
-static VDP2LineState ProgressiveLineState[2];
-static bool ProgressiveLineStateValid[2];
-
-static uint16_t BGON;
-static uint16_t MZCTL;
-static uint8_t MosaicVCount;
-
-static uint8_t SFSEL;
-static uint16_t SFCODE;
-
-static uint16_t CHCTLA;
-static uint16_t CHCTLB;
-
-// External background enable (EXTEN bit 0).  The external image
-// replaces NBG1's data source; everything downstream -- priority,
-// window, mosaic, colour calculation -- is NBG1's.  Only the Video CD
-// Card drives this input on a retail Saturn.
-static bool ExBGEnable;
-
-static uint16_t BMPNA;
-static uint8_t BMPNB;
-
-static uint16_t PNCN[4];
-static uint16_t PNCNR;
-
-static uint16_t PLSZ;
-static uint16_t MPOFN;
-static uint16_t MPOFR;
-
-static uint8_t MapRegs[4][4];
-static uint8_t RotMapRegs[2][16];
-//
-static uint16_t XScrollI[4], YScrollI[4];
-static uint8_t XScrollF[2], YScrollF[2];
-
-static uint16_t ZMCTL;
-static uint16_t SCRCTL;
-static uint32_t LineScrollAddr[2];
-static uint32_t VCScrollAddr;
-static uint32_t VCLast[2];
-
-static uint16_t XCoordInc[2], YCoordInc[2];
-static uint32_t YCoordAccum[2];
-static uint32_t MosEff_YCoordAccum[2];
-
-static uint32_t CurXScrollIF[2];
-static uint32_t CurYScrollIF[2];
-static uint16_t CurXCoordInc[2];
-static uint32_t CurLSA[2];
-
-static uint16_t NBG23_YCounter[2];
-static uint16_t MosEff_NBG23_YCounter[2];
-//
-static uint8_t RPMD;
-static uint8_t KTCTL[2];
-static uint16_t OVPNR[2];
-//
-static uint32_t BKTA;
-static uint32_t CurBackTabAddr;
-static uint16_t CurBackColor;
-
-static uint32_t LCTA;
-static uint32_t CurLCTabAddr;
-static uint16_t CurLCColor;
-
-static uint8_t LineColorEn;
-
-static uint16_t SFPRMD;
-static uint16_t CCCTL;
-static uint16_t SFCCMD;
-//
-static uint8_t NBGPrioNum[4];
-static uint8_t RBG0PrioNum;
-
-static uint8_t NBGCCRatio[4];
-static uint8_t RBG0CCRatio;
-static uint8_t LineColorCCRatio;
-static uint8_t BackCCRatio;
-
-//
-static struct
-{
- uint16_t XStart, XEnd;
- uint32_t LineWinAddr;
- bool LineWinEn;
- //
- bool YMet;
- uint16_t CurXStart, CurXEnd;
- uint32_t CurLineWinAddr;
-} Window[2];
-
-static uint8_t WinControl[8];
 enum
 {
  WINLAYER_NBG0 = 0,
@@ -272,36 +158,6 @@ enum
  WINLAYER_ROTPARAM = 6,
  WINLAYER_CC = 7,
 };
-
-static unsigned WinPieces[5];
-//
-static uint8_t SpriteCCCond;
-static uint8_t SpriteCCNum;
-static uint8_t SPCTL_Low;
-
-static uint16_t SDCTL;
-
-static uint8_t SpritePrioNum[8];
-static uint8_t SpriteCCRatio[8];
-
-static uint8_t SpriteCCLUT[8];	// Temp optimization data
-static uint8_t SpriteCC3Mask; 	// Temp optimization data
-
-//
-static uint8_t CRAMAddrOffs_NBG[4];
-static uint8_t CRAMAddrOffs_RBG0;
-static uint8_t CRAMAddrOffs_Sprite;
-//
-static uint8_t ColorOffsEn;
-static uint8_t ColorOffsSel;
-
-//enum
-//{
-// COLOFFS_ENSEL_NBG0 = 0,
-// COLOFFS_ENSEL_NBG1 = 0,
-//};
-
-static int32_t ColorOffs[2][3];	// [A,B] [R << 0, G << 8, B << 16]
 
 /* Field declarations split into a head block (before adj_map_regs)
  * and a tail block (after), so the two named structs can differ
@@ -355,6 +211,446 @@ struct TileFetcher_NonRot
  uint16_t cg_buf[16];		/* A cell's line of pixels, gathered when it is not contiguous in VRAM. */
 };
 
+struct RotVars
+{
+ int32_t Xsp, Ysp;// .10
+ int32_t Xp, Yp;	// .10
+ int32_t dX, dY;	// .10
+
+ int32_t kx, ky;	// .16
+
+ bool use_coeff;
+ uint32_t base_coeff;
+
+ struct TileFetcher_Rot tf;
+};
+
+/*
+ * Everything a line is drawn from, other than what belongs to the frame.
+ * Each rendering thread has one of these to itself, with its own copy of
+ * the VDP2's memory and registers; see RThreadEntry().  Functions that use
+ * it take it as "lr", and the names below stand for its members.
+ */
+struct WideRotState;
+
+struct LineRenderer
+{
+uint16_t VRAM[262144];
+uint16_t CRAM[2048];
+
+uint8_t HRes, VRes;
+bool BorderMode;
+uint8_t InterlaceMode;
+
+bool CRKTE;
+uint8_t CRAM_Mode;
+uint8_t VRAM_Mode;
+uint8_t RDBS_Mode;
+
+uint8_t VCPRegs[4][8];
+
+/* Renderer-side deinterlace output mode.
+ *
+ * OFF keeps the older mirror behaviour: draw the current field and copy
+ * it to the opposite row.  PROGRESSIVE renders both fields into one full-height output frame:
+ * for each interlaced source line, draw field 0 to the even output row
+ * and field 1 to the odd output row.  The small line-state snapshots below
+ * are Beetle-specific bookkeeping so the existing DrawLine() logic can
+ * be reused without porting Ymir/Kronos renderer code. */
+unsigned ConsumerDeinterlaceMode;
+
+
+VDP2LineState ProgressiveLineState[2];
+bool ProgressiveLineStateValid[2];
+
+uint16_t BGON;
+uint16_t MZCTL;
+uint8_t MosaicVCount;
+
+uint8_t SFSEL;
+uint16_t SFCODE;
+
+uint16_t CHCTLA;
+uint16_t CHCTLB;
+
+// External background enable (EXTEN bit 0).  The external image
+// replaces NBG1's data source; everything downstream -- priority,
+// window, mosaic, colour calculation -- is NBG1's.  Only the Video CD
+// Card drives this input on a retail Saturn.
+bool ExBGEnable;
+
+uint16_t BMPNA;
+uint8_t BMPNB;
+
+uint16_t PNCN[4];
+uint16_t PNCNR;
+
+uint16_t PLSZ;
+uint16_t MPOFN;
+uint16_t MPOFR;
+
+uint8_t MapRegs[4][4];
+uint8_t RotMapRegs[2][16];
+//
+uint16_t XScrollI[4], YScrollI[4];
+uint8_t XScrollF[2], YScrollF[2];
+
+uint16_t ZMCTL;
+uint16_t SCRCTL;
+uint32_t LineScrollAddr[2];
+uint32_t VCScrollAddr;
+uint32_t VCLast[2];
+
+uint16_t XCoordInc[2], YCoordInc[2];
+uint32_t YCoordAccum[2];
+uint32_t MosEff_YCoordAccum[2];
+
+uint32_t CurXScrollIF[2];
+uint32_t CurYScrollIF[2];
+uint16_t CurXCoordInc[2];
+uint32_t CurLSA[2];
+
+uint16_t NBG23_YCounter[2];
+uint16_t MosEff_NBG23_YCounter[2];
+//
+uint8_t RPMD;
+uint8_t KTCTL[2];
+uint16_t OVPNR[2];
+//
+uint32_t BKTA;
+uint32_t CurBackTabAddr;
+uint16_t CurBackColor;
+
+uint32_t LCTA;
+uint32_t CurLCTabAddr;
+uint16_t CurLCColor;
+
+uint8_t LineColorEn;
+
+uint16_t SFPRMD;
+uint16_t CCCTL;
+uint16_t SFCCMD;
+//
+uint8_t NBGPrioNum[4];
+uint8_t RBG0PrioNum;
+
+uint8_t NBGCCRatio[4];
+uint8_t RBG0CCRatio;
+uint8_t LineColorCCRatio;
+uint8_t BackCCRatio;
+
+//
+struct
+{
+ uint16_t XStart, XEnd;
+ uint32_t LineWinAddr;
+ bool LineWinEn;
+ //
+ bool YMet;
+ uint16_t CurXStart, CurXEnd;
+ uint32_t CurLineWinAddr;
+} Window[2];
+
+uint8_t WinControl[8];
+
+unsigned WinPieces[5];
+//
+uint8_t SpriteCCCond;
+uint8_t SpriteCCNum;
+uint8_t SPCTL_Low;
+
+uint16_t SDCTL;
+
+uint8_t SpritePrioNum[8];
+uint8_t SpriteCCRatio[8];
+
+uint8_t SpriteCCLUT[8];	// Temp optimization data
+uint8_t SpriteCC3Mask; 	// Temp optimization data
+
+//
+uint8_t CRAMAddrOffs_NBG[4];
+uint8_t CRAMAddrOffs_RBG0;
+uint8_t CRAMAddrOffs_Sprite;
+//
+uint8_t ColorOffsEn;
+uint8_t ColorOffsSel;
+
+//enum
+//{
+// COLOFFS_ENSEL_NBG0 = 0,
+// COLOFFS_ENSEL_NBG1 = 0,
+//};
+
+int32_t ColorOffs[2][3];	// [A,B] [R << 0, G << 8, B << 16]
+
+uint32_t ColorCache[2048];
+
+uint32_t VDP2REND_SlotGen;	/* Moves on with every register write and reset. */
+struct
+{
+ uint32_t gen;
+ uint8_t  cg_okm;
+ uint8_t  fix;
+ uint8_t  offs[4][8];
+} VDP2REND_SlotTab[2];
+
+/* What a thread needs only while it draws is from here on: not copied from
+ * one to another, see CopyState(). */
+uint64_t scratch_start;
+struct
+{
+ uint64_t spr[LB_W];
+ uint64_t rbg0[LB_W];
+ union
+ {
+  uint64_t nbg[4][8 + LB_W + 8];
+  struct
+  {
+   /* `sizeof(nbg)` here would walk up into the enclosing union, which
+    * the non-standard name lookup.  Spell
+    * the size out literally instead -- both branches stay in lockstep
+    * with the nbg array's declared dimensions above. */
+   uint8_t dummy[sizeof(uint64_t[4][8 + LB_W + 8]) / 2];
+   uint16_t vcscr[2][88 + 1 + 1];	/* + 1 for fine x scroll != 0, + 1 for pointer shenanigans in FetchVCScroll */
+  };
+  struct
+  {
+   uint8_t rotdummy[sizeof(uint64_t[4][8 + LB_W + 8]) / 4];
+   uint8_t rotabsel[352];	/* Also used as a scratch buffer in T_DrawRBG() to handle mosaic-related junk. */
+   struct RotVars rotv[2];
+   uint32_t rotcoeff[352];
+  };
+ };
+ __attribute__((aligned(16))) uint8_t lc[LB_W];
+} LB;
+
+// LB.* zero-fill skip state.
+//
+// Six layer buffers in LB (sprite, rbg0, nbg[0..3]) get zero-filled
+// per scanline when their corresponding layer is disabled, so MixIt
+// can read 0 for them while still doing its priority comparisons.
+// Each fill is w * sizeof(uint64_t) bytes (2.5 - 5.5 KB depending on
+// resolution). For a game with one or two layers permanently
+// disabled that is 5 - 10 KB / line * 240 lines * 60 fps =
+// ~70 - 150 MB/s of pure zero-writing.
+//
+// But the buffers are static, so once we have zeroed one, it stays
+// zero until something writes content to it. Track per-buffer
+// "is currently all zeros in the [0, cleared_w) range" state; skip
+// the fill if it is still clean. Mark dirty whenever a real render
+// (DrawSpriteData / DrawRBG / DrawNBG / DrawNBG23) writes content.
+//
+// Because all six buffers always get filled at the same `w` on any
+// given scanline, a single shared "last width zero-filled" suffices
+// instead of a per-buffer cleared_w; when w changes between lines
+// (resolution / HRes register change) we invalidate every flag in
+// one shot at the top of DrawLine and the next clean line re-zeros
+// at the new width.
+//
+// State is process-lifetime: zero-initialised at startup matches
+// the layer buffers themselves being zero-initialised
+// (uninitialised static data in C++), and Reset paths in this file
+// memset whole regions so the all-zero invariant always holds at
+// the boundary.
+//
+bool     LB_clean_rbg0;    // LB.rbg0[0 .. LB_cleaned_w) is all zeros
+bool     LB_clean_nbg[4];  // LB.nbg[n][8 .. 8 + LB_cleaned_w) is all zeros
+unsigned LB_cleaned_w;     // width at which the clean flags were established
+
+/* See EXBG_Cols(). */
+struct
+{
+   uint32_t seq;   /* EXBG.seq it was made for */
+   uint16_t w;
+   bool vdp2_hd;
+   int16_t col[704];
+} EXBGCol;
+
+#ifdef HAVE_VDP1_HWR
+/* A line at its original size, on its way to being enlarged. */
+uint32_t ScaleTmp[704];
+/* Lines drawn with enlarged sprite rows; output pixels in them, and of
+ * those, how many were mixed (the rest copied).   */
+uint64_t WideLines;
+uint64_t WidePix[2];
+/* Lines drawn with enlarged rotation layers. */
+uint64_t WideRotLines;
+/* Copies of the 1x line buffers of the other layers; of the sprite layer's
+ * only for lines without enlarged sprite data. */
+struct
+{
+ uint64_t spr[704];
+ uint64_t rbg0[704];
+ uint64_t nbg[4][704];
+ uint8_t lc[704];
+} WideBak;
+
+/* Entries to mix: sprite word, 1x pixel, output pixel, result. */
+struct
+{
+ /* One more than can be listed; see WideRotGatherBody(). */
+ uint16_t word[LB_W + 1];
+ uint16_t i[LB_W + 1];
+ uint16_t j[LB_W + 1];
+ uint32_t out[LB_W];
+
+ /* Output pixels with the same 1x pixel and sprite word as the entry
+  * listed just before them in the same row: where they go, and which
+  * entry. */
+ uint16_t dup_j[LB_W + 1];
+ uint16_t dup_m[LB_W + 1];
+ unsigned dup_count;
+} WideComp;
+
+/* Per 1x pixel of the line: the last sprite word mixed for it in an
+ * earlier row (0x10000: none yet), and the result. */
+struct
+{
+ uint32_t word[704];
+ uint32_t out[704];
+} WideCache;
+
+/* What ApplyWin() would do to the sprite layer, as AND masks, per 1x pixel
+ * and sprite window bit. */
+uint64_t WideWinMask[704][2];
+
+/* Mesh mixed by halves (mesh_blend): the output pixels of a row and which
+ * pair of entries each takes; and per 1x pixel, the last pair of sprite
+ * words mixed for it (1 << 32 | first | second << 16; 0: none yet) and the
+ * result, as WideCache. */
+struct
+{
+ uint16_t j[LB_W];
+ uint16_t m[LB_W];
+ uint64_t key[704];
+ uint32_t out[704];
+} WideMB;
+
+/* The last output row done of the line, as its sprite words and mixed
+ * pixels (without blended meshes).  Before the first one, the 1x line's,
+ * enlarged; WideRefWord always is. */
+MDFN_ALIGN(16) uint16_t WideRowWord[352 * OUT_SCALE_MAX];
+MDFN_ALIGN(16) uint16_t WideRefWord[352 * OUT_SCALE_MAX];
+uint32_t WideRowPix[LB_W];
+
+/* Enlarged rotation layers (vdp2_rot_hires.inc); NULL if they're off.  And
+ * how SetupRotVars() reads coefficients, for them. */
+struct WideRotState* WideRot;
+bool WideBankTab[4];
+bool WidePerDot;
+#endif
+};
+
+static struct LineRenderer Renderer0;	/* Of the first thread. */
+
+#define VRAM                     (lr->VRAM)
+#define CRAM                     (lr->CRAM)
+#define HRes                     (lr->HRes)
+#define VRes                     (lr->VRes)
+#define BorderMode               (lr->BorderMode)
+#define InterlaceMode            (lr->InterlaceMode)
+#define CRKTE                    (lr->CRKTE)
+#define CRAM_Mode                (lr->CRAM_Mode)
+#define VRAM_Mode                (lr->VRAM_Mode)
+#define RDBS_Mode                (lr->RDBS_Mode)
+#define VCPRegs                  (lr->VCPRegs)
+#define ConsumerDeinterlaceMode  (lr->ConsumerDeinterlaceMode)
+#define ProgressiveLineState     (lr->ProgressiveLineState)
+#define ProgressiveLineStateValid (lr->ProgressiveLineStateValid)
+#define BGON                     (lr->BGON)
+#define MZCTL                    (lr->MZCTL)
+#define MosaicVCount             (lr->MosaicVCount)
+#define SFSEL                    (lr->SFSEL)
+#define SFCODE                   (lr->SFCODE)
+#define CHCTLA                   (lr->CHCTLA)
+#define CHCTLB                   (lr->CHCTLB)
+#define ExBGEnable               (lr->ExBGEnable)
+#define BMPNA                    (lr->BMPNA)
+#define BMPNB                    (lr->BMPNB)
+#define PNCN                     (lr->PNCN)
+#define PNCNR                    (lr->PNCNR)
+#define PLSZ                     (lr->PLSZ)
+#define MPOFN                    (lr->MPOFN)
+#define MPOFR                    (lr->MPOFR)
+#define MapRegs                  (lr->MapRegs)
+#define RotMapRegs               (lr->RotMapRegs)
+#define XScrollI                 (lr->XScrollI)
+#define YScrollI                 (lr->YScrollI)
+#define XScrollF                 (lr->XScrollF)
+#define YScrollF                 (lr->YScrollF)
+#define ZMCTL                    (lr->ZMCTL)
+#define SCRCTL                   (lr->SCRCTL)
+#define LineScrollAddr           (lr->LineScrollAddr)
+#define VCScrollAddr             (lr->VCScrollAddr)
+#define VCLast                   (lr->VCLast)
+#define XCoordInc                (lr->XCoordInc)
+#define YCoordInc                (lr->YCoordInc)
+#define YCoordAccum              (lr->YCoordAccum)
+#define MosEff_YCoordAccum       (lr->MosEff_YCoordAccum)
+#define CurXScrollIF             (lr->CurXScrollIF)
+#define CurYScrollIF             (lr->CurYScrollIF)
+#define CurXCoordInc             (lr->CurXCoordInc)
+#define CurLSA                   (lr->CurLSA)
+#define NBG23_YCounter           (lr->NBG23_YCounter)
+#define MosEff_NBG23_YCounter    (lr->MosEff_NBG23_YCounter)
+#define RPMD                     (lr->RPMD)
+#define KTCTL                    (lr->KTCTL)
+#define OVPNR                    (lr->OVPNR)
+#define BKTA                     (lr->BKTA)
+#define CurBackTabAddr           (lr->CurBackTabAddr)
+#define CurBackColor             (lr->CurBackColor)
+#define LCTA                     (lr->LCTA)
+#define CurLCTabAddr             (lr->CurLCTabAddr)
+#define CurLCColor               (lr->CurLCColor)
+#define LineColorEn              (lr->LineColorEn)
+#define SFPRMD                   (lr->SFPRMD)
+#define CCCTL                    (lr->CCCTL)
+#define SFCCMD                   (lr->SFCCMD)
+#define NBGPrioNum               (lr->NBGPrioNum)
+#define RBG0PrioNum              (lr->RBG0PrioNum)
+#define NBGCCRatio               (lr->NBGCCRatio)
+#define RBG0CCRatio              (lr->RBG0CCRatio)
+#define LineColorCCRatio         (lr->LineColorCCRatio)
+#define BackCCRatio              (lr->BackCCRatio)
+#define Window                   (lr->Window)
+#define WinControl               (lr->WinControl)
+#define WinPieces                (lr->WinPieces)
+#define SpriteCCCond             (lr->SpriteCCCond)
+#define SpriteCCNum              (lr->SpriteCCNum)
+#define SPCTL_Low                (lr->SPCTL_Low)
+#define SDCTL                    (lr->SDCTL)
+#define SpritePrioNum            (lr->SpritePrioNum)
+#define SpriteCCRatio            (lr->SpriteCCRatio)
+#define SpriteCCLUT              (lr->SpriteCCLUT)
+#define SpriteCC3Mask            (lr->SpriteCC3Mask)
+#define CRAMAddrOffs_NBG         (lr->CRAMAddrOffs_NBG)
+#define CRAMAddrOffs_RBG0        (lr->CRAMAddrOffs_RBG0)
+#define CRAMAddrOffs_Sprite      (lr->CRAMAddrOffs_Sprite)
+#define ColorOffsEn              (lr->ColorOffsEn)
+#define ColorOffsSel             (lr->ColorOffsSel)
+#define ColorOffs                (lr->ColorOffs)
+#define LB_clean_rbg0            (lr->LB_clean_rbg0)
+#define LB_clean_nbg             (lr->LB_clean_nbg)
+#define LB_cleaned_w             (lr->LB_cleaned_w)
+#define EXBGCol                  (lr->EXBGCol)
+#define ScaleTmp                 (lr->ScaleTmp)
+#define WideLines                (lr->WideLines)
+#define WidePix                  (lr->WidePix)
+#define WideRotLines             (lr->WideRotLines)
+#define WideBak                  (lr->WideBak)
+#define WideComp                 (lr->WideComp)
+#define WideCache                (lr->WideCache)
+#define WideWinMask              (lr->WideWinMask)
+#define WideMB                   (lr->WideMB)
+#define WideRowWord              (lr->WideRowWord)
+#define WideRefWord              (lr->WideRefWord)
+#define WideRowPix               (lr->WideRowPix)
+#define WideRot                  (lr->WideRot)
+#define ColorCache               (lr->ColorCache)
+#define VDP2REND_SlotGen         (lr->VDP2REND_SlotGen)
+#define VDP2REND_SlotTab         (lr->VDP2REND_SlotTab)
+#define LB                       (lr->LB)
+
 /*
  Bitmap data by access slot, NBG0 and NBG1, in the hi-res modes.
 
@@ -370,16 +666,8 @@ struct TileFetcher_NonRot
  (3D Baseball's nameplates, Dark Savior's title screen; Ymir's VRAM access notes).
  NBG2 and NBG3 are not handled here.
 */
-static uint32_t VDP2REND_SlotGen = 1;	/* Moves on with every register write and reset. */
-static struct
-{
- uint32_t gen;
- uint8_t  cg_okm;
- uint8_t  fix;
- uint8_t  offs[4][8];
-} VDP2REND_SlotTab[2];
 
-static void TileFetcher_NonRot_SlotSetup(struct TileFetcher_NonRot* self, const unsigned n, const bool bmen)
+static void TileFetcher_NonRot_SlotSetup(struct LineRenderer* const lr, struct TileFetcher_NonRot* self, const unsigned n, const bool bmen)
 {
  const unsigned zm = (n < 2) ? ((ZMCTL >> (n << 3)) & 0x3) : 0;
  unsigned cg_okm, bank, ac;
@@ -454,7 +742,7 @@ static void TileFetcher_NonRot_SlotSetup(struct TileFetcher_NonRot* self, const 
 /* Points tile_vrb at the cell's bitmap data as the layer shows it, see
  * TileFetcher_NonRot_SlotSetup(): lent in place from VRAM when it is contiguous there,
  * gathered into cg_buf when not.  Off the fast path: reached only for a bank in cg_fix. */
-static NO_INLINE void TileFetcher_NonRot_Fix(struct TileFetcher_NonRot* self, const unsigned bpp, const uint32_t ix, const uint32_t iy)
+static NO_INLINE void TileFetcher_NonRot_Fix(struct LineRenderer* const lr, struct TileFetcher_NonRot* self, const unsigned bpp, const uint32_t ix, const uint32_t iy)
 {
  const unsigned units = bpp >> 2;	/* 32-bit units in 8 pixels */
  const unsigned ppu = 32 / bpp;	/* Pixels a unit */
@@ -510,9 +798,9 @@ static NO_INLINE void TileFetcher_NonRot_Fix(struct TileFetcher_NonRot* self, co
 }
 
 /* The slot offsets' part of the shared bodies below, by IS_ROT: nothing for a rotation layer. */
-#define TILEFETCHER_SLOT_SETUP_0 TileFetcher_NonRot_SlotSetup(self, n, bmen);
+#define TILEFETCHER_SLOT_SETUP_0 TileFetcher_NonRot_SlotSetup(lr, self, n, bmen);
 #define TILEFETCHER_SLOT_SETUP_1
-#define TILEFETCHER_SLOT_FIX_0(TA_BPP) if(MDFN_UNLIKELY(self->cg_fix)) TileFetcher_NonRot_Fix(self, (TA_BPP), ix, iy);
+#define TILEFETCHER_SLOT_FIX_0(TA_BPP) if(MDFN_UNLIKELY(self->cg_fix)) TileFetcher_NonRot_Fix(lr, self, (TA_BPP), ix, iy);
 #define TILEFETCHER_SLOT_FIX_1(TA_BPP)
 
 /* Field-redirect block: bare field-name tokens (`pcco`, `BMOffset`,
@@ -747,34 +1035,34 @@ static NO_INLINE void TileFetcher_NonRot_Fix(struct TileFetcher_NonRot* self, co
   return (IS_ROT) && is_outside && (PlaneOver & 2);                                                                     \
  }
 
-static INLINE void TileFetcher_Rot_Start(struct TileFetcher_Rot* self, const unsigned n, const bool bmen, const unsigned map_offset, const uint8_t* map_regs)
+static INLINE void TileFetcher_Rot_Start(struct LineRenderer* const lr, struct TileFetcher_Rot* self, const unsigned n, const bool bmen, const unsigned map_offset, const uint8_t* map_regs)
  TILEFETCHER_START_BODY(1)
 
-static INLINE void TileFetcher_NonRot_Start(struct TileFetcher_NonRot* self, const unsigned n, const bool bmen, const unsigned map_offset, const uint8_t* map_regs)
+static INLINE void TileFetcher_NonRot_Start(struct LineRenderer* const lr, struct TileFetcher_NonRot* self, const unsigned n, const bool bmen, const unsigned map_offset, const uint8_t* map_regs)
  TILEFETCHER_START_BODY(0)
 
-static MDFN_FORCE_INLINE bool TileFetcher_Rot_Fetch_4(struct TileFetcher_Rot* self, const bool bmen, const uint32_t ix, const uint32_t iy)
+static MDFN_FORCE_INLINE bool TileFetcher_Rot_Fetch_4(struct LineRenderer* const lr, struct TileFetcher_Rot* self, const bool bmen, const uint32_t ix, const uint32_t iy)
  TILEFETCHER_FETCH_BODY(1, 4)
 
-static MDFN_FORCE_INLINE bool TileFetcher_Rot_Fetch_8(struct TileFetcher_Rot* self, const bool bmen, const uint32_t ix, const uint32_t iy)
+static MDFN_FORCE_INLINE bool TileFetcher_Rot_Fetch_8(struct LineRenderer* const lr, struct TileFetcher_Rot* self, const bool bmen, const uint32_t ix, const uint32_t iy)
  TILEFETCHER_FETCH_BODY(1, 8)
 
-static MDFN_FORCE_INLINE bool TileFetcher_Rot_Fetch_16(struct TileFetcher_Rot* self, const bool bmen, const uint32_t ix, const uint32_t iy)
+static MDFN_FORCE_INLINE bool TileFetcher_Rot_Fetch_16(struct LineRenderer* const lr, struct TileFetcher_Rot* self, const bool bmen, const uint32_t ix, const uint32_t iy)
  TILEFETCHER_FETCH_BODY(1, 16)
 
-static MDFN_FORCE_INLINE bool TileFetcher_Rot_Fetch_32(struct TileFetcher_Rot* self, const bool bmen, const uint32_t ix, const uint32_t iy)
+static MDFN_FORCE_INLINE bool TileFetcher_Rot_Fetch_32(struct LineRenderer* const lr, struct TileFetcher_Rot* self, const bool bmen, const uint32_t ix, const uint32_t iy)
  TILEFETCHER_FETCH_BODY(1, 32)
 
-static MDFN_FORCE_INLINE bool TileFetcher_NonRot_Fetch_4(struct TileFetcher_NonRot* self, const bool bmen, const uint32_t ix, const uint32_t iy)
+static MDFN_FORCE_INLINE bool TileFetcher_NonRot_Fetch_4(struct LineRenderer* const lr, struct TileFetcher_NonRot* self, const bool bmen, const uint32_t ix, const uint32_t iy)
  TILEFETCHER_FETCH_BODY(0, 4)
 
-static MDFN_FORCE_INLINE bool TileFetcher_NonRot_Fetch_8(struct TileFetcher_NonRot* self, const bool bmen, const uint32_t ix, const uint32_t iy)
+static MDFN_FORCE_INLINE bool TileFetcher_NonRot_Fetch_8(struct LineRenderer* const lr, struct TileFetcher_NonRot* self, const bool bmen, const uint32_t ix, const uint32_t iy)
  TILEFETCHER_FETCH_BODY(0, 8)
 
-static MDFN_FORCE_INLINE bool TileFetcher_NonRot_Fetch_16(struct TileFetcher_NonRot* self, const bool bmen, const uint32_t ix, const uint32_t iy)
+static MDFN_FORCE_INLINE bool TileFetcher_NonRot_Fetch_16(struct LineRenderer* const lr, struct TileFetcher_NonRot* self, const bool bmen, const uint32_t ix, const uint32_t iy)
  TILEFETCHER_FETCH_BODY(0, 16)
 
-static MDFN_FORCE_INLINE bool TileFetcher_NonRot_Fetch_32(struct TileFetcher_NonRot* self, const bool bmen, const uint32_t ix, const uint32_t iy)
+static MDFN_FORCE_INLINE bool TileFetcher_NonRot_Fetch_32(struct LineRenderer* const lr, struct TileFetcher_NonRot* self, const bool bmen, const uint32_t ix, const uint32_t iy)
  TILEFETCHER_FETCH_BODY(0, 32)
 
 /* Drop the field-redirect aliases so subsequent code (the function-
@@ -821,84 +1109,13 @@ static MDFN_FORCE_INLINE bool TileFetcher_NonRot_Fetch_32(struct TileFetcher_Non
  * an object; call sites that previously had an `auto& tf` C++
  * reference pass `&tf`, which decays to the right pointer type. */
 #define TF_ROT_FETCH(self_p, bpp, bmen, ix, iy) \
- TileFetcher_Rot_Fetch_##bpp((self_p), (bmen), (ix), (iy))
+ TileFetcher_Rot_Fetch_##bpp(lr, (self_p), (bmen), (ix), (iy))
 
 #define TF_NR_FETCH(self_p, bpp, bmen, ix, iy) \
- TileFetcher_NonRot_Fetch_##bpp((self_p), (bmen), (ix), (iy))
+ TileFetcher_NonRot_Fetch_##bpp(lr, (self_p), (bmen), (ix), (iy))
 
-struct RotVars
-{
- int32_t Xsp, Ysp;// .10
- int32_t Xp, Yp;	// .10
- int32_t dX, dY;	// .10
 
- int32_t kx, ky;	// .16
 
- bool use_coeff;
- uint32_t base_coeff;
-
- struct TileFetcher_Rot tf;
-};
-
-static struct
-{
- uint64_t spr[LB_W];
- uint64_t rbg0[LB_W];
- union
- {
-  uint64_t nbg[4][8 + LB_W + 8];
-  struct
-  {
-   /* `sizeof(nbg)` here would walk up into the enclosing union, which
-    * the non-standard name lookup.  Spell
-    * the size out literally instead -- both branches stay in lockstep
-    * with the nbg array's declared dimensions above. */
-   uint8_t dummy[sizeof(uint64_t[4][8 + LB_W + 8]) / 2];
-   uint16_t vcscr[2][88 + 1 + 1];	/* + 1 for fine x scroll != 0, + 1 for pointer shenanigans in FetchVCScroll */
-  };
-  struct
-  {
-   uint8_t rotdummy[sizeof(uint64_t[4][8 + LB_W + 8]) / 4];
-   uint8_t rotabsel[352];	/* Also used as a scratch buffer in T_DrawRBG() to handle mosaic-related junk. */
-   struct RotVars rotv[2];
-   uint32_t rotcoeff[352];
-  };
- };
- __attribute__((aligned(16))) uint8_t lc[LB_W];
-} LB;
-
-// LB.* zero-fill skip state.
-//
-// Six layer buffers in LB (sprite, rbg0, nbg[0..3]) get zero-filled
-// per scanline when their corresponding layer is disabled, so MixIt
-// can read 0 for them while still doing its priority comparisons.
-// Each fill is w * sizeof(uint64_t) bytes (2.5 - 5.5 KB depending on
-// resolution). For a game with one or two layers permanently
-// disabled that is 5 - 10 KB / line * 240 lines * 60 fps =
-// ~70 - 150 MB/s of pure zero-writing.
-//
-// But the buffers are static, so once we have zeroed one, it stays
-// zero until something writes content to it. Track per-buffer
-// "is currently all zeros in the [0, cleared_w) range" state; skip
-// the fill if it is still clean. Mark dirty whenever a real render
-// (DrawSpriteData / DrawRBG / DrawNBG / DrawNBG23) writes content.
-//
-// Because all six buffers always get filled at the same `w` on any
-// given scanline, a single shared "last width zero-filled" suffices
-// instead of a per-buffer cleared_w; when w changes between lines
-// (resolution / HRes register change) we invalidate every flag in
-// one shot at the top of DrawLine and the next clean line re-zeros
-// at the new width.
-//
-// State is process-lifetime: zero-initialised at startup matches
-// the layer buffers themselves being zero-initialised
-// (uninitialised static data in C++), and Reset paths in this file
-// memset whole regions so the all-zero invariant always holds at
-// the boundary.
-//
-static bool     LB_clean_rbg0;    // LB.rbg0[0 .. LB_cleaned_w) is all zeros
-static bool     LB_clean_nbg[4];  // LB.nbg[n][8 .. 8 + LB_cleaned_w) is all zeros
-static unsigned LB_cleaned_w;     // width at which the clean flags were established
 
 // ColorOffsEn, etc. ?...hmm, discrepancy with ColorCalcEn and LineColorEn...
 enum
@@ -918,8 +1135,7 @@ enum
 //
 //
 //
-static uint32_t ColorCache[2048];
-static void CacheCRE(const unsigned cri)
+static void CacheCRE(struct LineRenderer* const lr, const unsigned cri)
 {
  if(CRAM_Mode & CRAM_MODE_RGB888_1024)
  {
@@ -937,26 +1153,26 @@ static void CacheCRE(const unsigned cri)
  }
 }
 
-static void RecalcColorCache(void)
+static void RecalcColorCache(struct LineRenderer* const lr)
 {
  if(CRAM_Mode & CRAM_MODE_RGB888_1024)
  {
   for(unsigned i = 0; i < 2048; i += 2)
-   CacheCRE(i);
+   CacheCRE(lr, i);
  }
  else
  {
   const unsigned count = (CRAM_Mode == CRAM_MODE_RGB555_2048) ? 2048 : 1024;
 
   for(unsigned i = 0; i < count; i++)
-   CacheCRE(i);
+   CacheCRE(lr, i);
  }
 }
 
 //
 // Register writes seem to always be 16-bit
 //
-static INLINE void RegsWrite(uint32_t A, uint16_t V)
+static INLINE void RegsWrite(struct LineRenderer* const lr, uint32_t A, uint16_t V)
 {
  A &= 0x1FE;
  VDP2REND_SlotGen++;
@@ -992,7 +1208,7 @@ static INLINE void RegsWrite(uint32_t A, uint16_t V)
 	 RDBS_Mode = V & 0xFF;
 
 	 if(old_CRAM_Mode != CRAM_Mode)
-	  RecalcColorCache();
+	  RecalcColorCache(lr);
 	}
 	break;
   //
@@ -1386,19 +1602,19 @@ static INLINE void RegsWrite(uint32_t A, uint16_t V)
     case CRAM_MODE_RGB555_1024:                                                  \
         (CRAM + 0x000)[cri & 0x3FF] = DB;                                        \
         (CRAM + 0x400)[cri & 0x3FF] = DB;                                        \
-        CacheCRE(cri);                                                           \
+        CacheCRE(lr, cri);                                                           \
         break;                                                                   \
                                                                                  \
     case CRAM_MODE_RGB555_2048:                                                  \
         CRAM[cri] = DB;                                                          \
-        CacheCRE(cri);                                                           \
+        CacheCRE(lr, cri);                                                           \
         break;                                                                   \
                                                                                  \
     case CRAM_MODE_RGB888_1024:                                                  \
     case CRAM_MODE_ILLEGAL:                                                      \
     default:                                                                     \
         CRAM[((cri >> 1) & 0x3FF) | ((cri & 1) << 10)] = DB;                     \
-        CacheCRE(cri);                                                           \
+        CacheCRE(lr, cri);                                                           \
         break;                                                                   \
   }                                                                              \
                                                                                  \
@@ -1408,16 +1624,16 @@ static INLINE void RegsWrite(uint32_t A, uint16_t V)
  /* Registers */                                                                 \
  if(A < 0x1C0000)                                                                \
  {                                                                               \
-  RegsWrite(A, DB);                                                              \
+  RegsWrite(lr, A, DB);                                                              \
                                                                                  \
   return;                                                                        \
  }                                                                               \
 }
 
-static INLINE void MemW_u8 (uint32_t A, const uint16_t DB) MEMW_BODY(0xFF00 >> ((A & 1) << 3))
-static INLINE void MemW_u16(uint32_t A, const uint16_t DB) MEMW_BODY(0xFFFF)
+static INLINE void MemW_u8 (struct LineRenderer* const lr, uint32_t A, const uint16_t DB) MEMW_BODY(0xFF00 >> ((A & 1) << 3))
+static INLINE void MemW_u16(struct LineRenderer* const lr, uint32_t A, const uint16_t DB) MEMW_BODY(0xFFFF)
 
-static void Reset(bool powering_up)
+static void Reset(struct LineRenderer* const lr, bool powering_up)
 {
  VDP2REND_SlotGen++;
  if(powering_up)
@@ -1632,7 +1848,7 @@ enum
  //SPECIAL_CCALC_SHIFT = 63
 };
 
-static INLINE void GetCWV(const uint8_t ctrl, const bool* const xmet, bool* cwv)
+static INLINE void GetCWV(struct LineRenderer* const lr, const uint8_t ctrl, const bool* const xmet, bool* cwv)
 {
  const bool logic = (ctrl >> 7) & 1;	// 0 = OR, 1 = AND
  const bool w_enable[2] = { (bool)(ctrl & 0x02), (bool)(ctrl & 0x08) };
@@ -1657,7 +1873,7 @@ static INLINE void GetCWV(const uint8_t ctrl, const bool* const xmet, bool* cwv)
  }
 }
 
-static void GetWinRotAB(void)
+static void GetWinRotAB(struct LineRenderer* const lr)
 {
  unsigned x = 0;
 
@@ -1672,7 +1888,7 @@ static void GetWinRotAB(void)
   //
   bool cwv[2];
 
-  GetCWV(WinControl[WINLAYER_ROTPARAM], xmet, cwv);
+  GetCWV(lr, WinControl[WINLAYER_ROTPARAM], xmet, cwv);
 
   /* Branchless cwv[bool] selection (same idea as ApplyWin's slow
    * path) so SLP can vectorize: sel_or | (sel_xor & sel_bits). */
@@ -1691,7 +1907,7 @@ static void GetWinRotAB(void)
  }
 }
 
-static void ApplyWin(const unsigned wlayer, uint64_t* __restrict__ buf)
+static void ApplyWin(struct LineRenderer* const lr, const unsigned wlayer, uint64_t* __restrict__ buf)
 {
  unsigned x = 0;
 
@@ -1708,8 +1924,8 @@ static void ApplyWin(const unsigned wlayer, uint64_t* __restrict__ buf)
   bool cwv[2];
   bool cc_cwv[2];
 
-  GetCWV(WinControl[wlayer], xmet, cwv);
-  GetCWV(WinControl[WINLAYER_CC], xmet, cc_cwv);
+  GetCWV(lr, WinControl[wlayer], xmet, cwv);
+  GetCWV(lr, WinControl[WINLAYER_CC], xmet, cc_cwv);
 
   if(!((cwv[0] ^ cwv[1]) | (cc_cwv[0] ^ cc_cwv[1])))	// Fast path(no sprite window, or sprite window wouldn't have an effect in this piece).
   {
@@ -1765,7 +1981,7 @@ static void ApplyWin(const unsigned wlayer, uint64_t* __restrict__ buf)
  #pragma GCC push_options
  #pragma GCC optimize("no-unroll-loops,no-peel-loops,no-crossjumping")
 #endif
-static NO_INLINE void ApplyHMosaic(const unsigned layer, uint64_t* buf, const unsigned w)
+static NO_INLINE void ApplyHMosaic(struct LineRenderer* const lr, const unsigned layer, uint64_t* buf, const unsigned w)
 {
  if(!(MZCTL & (1U << layer)))
   return;
@@ -1813,7 +2029,7 @@ static NO_INLINE void ApplyHMosaic(const unsigned layer, uint64_t* buf, const un
 //	[Entry 44] [Entry 44] [Entry 0] [Entry 1]
 //
 
-static void FetchVCScroll(const unsigned w)
+static void FetchVCScroll(struct LineRenderer* const lr, const unsigned w)
 {
  const bool vcon[2] = { (bool)(SCRCTL & BGON & !(MZCTL & 0x1)), (bool)((SCRCTL >> 8) & (BGON >> 1) & !(MZCTL & 0x2) & 0x1) };
  const unsigned max_cyc = (HRes & 0x6) ? 4 : 8;
@@ -2056,7 +2272,7 @@ do                                                                              
  * gathers in one TBL.  The wrap case (pcco_m in [2033..2047]) falls back to
  * scalar.  On amd64 / others the scalar fallback runs unconditionally, which
  * is codegen-equivalent to the 8 inlined MAKE_NBG{,RBG}_PIX stamps it replaces. */
-static MDFN_FORCE_INLINE void DrawCell8_BPP4(uint64_t* out,
+static MDFN_FORCE_INLINE void DrawCell8_BPP4(struct LineRenderer* const lr, uint64_t* out,
                                              uint32_t pcco,
                                              uint16_t vrb0,
                                              uint16_t vrb1,
@@ -2221,7 +2437,7 @@ static MDFN_FORCE_INLINE void DrawCell8_BPP4(uint64_t* out,
  tf.AuxMode = (PNCN[n] >> 14) & 1;                                                                                      \
  tf.Supp = (PNCN[n] & 0x3FF); /* Supplement bits when PNDSize == 1 */                                                   \
 /* */                                                                                                                   \
- TileFetcher_NonRot_Start(&tf, n, (BMEN), (MPOFN >> (n << 2)) & 0x7, MapRegs[n]);                                                            \
+ TileFetcher_NonRot_Start(lr, &tf, n, (BMEN), (MPOFN >> (n << 2)) & 0x7, MapRegs[n]);                                                            \
                                                                                                                        \
  MAKE_SFCODE_LUT((PMODE), (CCMODE), n, sfcode_lut);                                                                     \
                                                                                                                        \
@@ -2294,9 +2510,9 @@ static MDFN_FORCE_INLINE void DrawCell8_BPP4(uint64_t* out,
     if((CCMODE) == 1 || (CCMODE) == 2) pbor_pre |= (tf.scc << PIX_CCE_SHIFT);                                           \
     if((PMODE)  == 1 || (PMODE)  == 2) pbor_pre |= (tf.spr << PIX_PRIO_SHIFT);                                          \
     if(tf.cellx_xor & 0x7)                                                                                              \
-     DrawCell8_BPP4(&bgbuf[i], tf.pcco, tf.tile_vrb[0], tf.tile_vrb[1], pbor_pre, sfcode_lut, (bool)(IGNTP), (PMODE), (CCMODE), true ); \
+     DrawCell8_BPP4(lr, &bgbuf[i], tf.pcco, tf.tile_vrb[0], tf.tile_vrb[1], pbor_pre, sfcode_lut, (bool)(IGNTP), (PMODE), (CCMODE), true ); \
     else                                                                                                                \
-     DrawCell8_BPP4(&bgbuf[i], tf.pcco, tf.tile_vrb[0], tf.tile_vrb[1], pbor_pre, sfcode_lut, (bool)(IGNTP), (PMODE), (CCMODE), false); \
+     DrawCell8_BPP4(lr, &bgbuf[i], tf.pcco, tf.tile_vrb[0], tf.tile_vrb[1], pbor_pre, sfcode_lut, (bool)(IGNTP), (PMODE), (CCMODE), false); \
    }                                                                                                                    \
    else                                                                                                                 \
    {                                                                                                                    \
@@ -2347,7 +2563,7 @@ static MDFN_FORCE_INLINE void DrawCell8_BPP4(uint64_t* out,
  T_DrawNBG_##BMEN##_##CM##_##IGNTP##_##PMODE##_##CCMODE
 
 #define DEFINE_T_DrawNBG(BMEN, CM, BPP, ISRGB, IGNTP, PMODE, CCMODE)                              \
- static void T_DrawNBG_NAME(BMEN, CM, IGNTP, PMODE, CCMODE)(const unsigned n, uint64_t* bgbuf,    \
+ static void T_DrawNBG_NAME(BMEN, CM, IGNTP, PMODE, CCMODE)(struct LineRenderer* const lr, const unsigned n, uint64_t* bgbuf,    \
                                                             const unsigned w,                     \
                                                             const uint32_t pix_base_or)           \
  T_DrawNBG_BODY(BMEN, BPP, ISRGB, IGNTP, PMODE, CCMODE)
@@ -2481,26 +2697,21 @@ static struct
    const uint8_t *luma;
    uint32_t lpitch;
    MPEG_DisplayState ds;
-   bool col_valid;   /* EXBG_Col matches this frame; render thread sets it */
-   uint16_t col_w;
-   bool col_vdp2_hd;
+   uint32_t seq;     /* Moves on with every latch, for EXBG_Cols(). */
 } EXBG;
 
 /*
    Display column to source column, or -1 for the border, for the frame
    being drawn.  Everything that decides it -- the window, FRAT scaling,
    mosaic, the picture width and the dot clock ratio -- is fixed for the
-   frame by the latch, so it is worked out once per frame on the render
+   frame by the latch, so it is worked out once per frame on each render
    thread instead of once per pixel per line, which took the FRAT divide
-   and the mosaic modulo out of the inner loop.  Only the render thread
-   touches the table; LatchEXBG only clears col_valid, while the render
-   thread is idle.
+   and the mosaic modulo out of the inner loop.  LatchEXBG moves EXBG.seq
+   on while no lines are being drawn, which makes the tables stale.
 */
-static int16_t EXBG_Col[704];
-
-static const int16_t *EXBG_Cols(const unsigned w, const bool vdp2_hd)
+static const int16_t *EXBG_Cols(struct LineRenderer* const lr, const unsigned w, const bool vdp2_hd)
 {
-   if(!EXBG.col_valid || EXBG.col_w != w || EXBG.col_vdp2_hd != vdp2_hd)
+   if(EXBGCol.seq != EXBG.seq || EXBGCol.w != w || EXBGCol.vdp2_hd != vdp2_hd)
    {
       const bool card_hd = EXBG.hd;
       unsigned x;
@@ -2510,20 +2721,20 @@ static const int16_t *EXBG_Cols(const unsigned w, const bool vdp2_hd)
          const unsigned cx = (card_hd == vdp2_hd) ? x : (card_hd ? (x << 1) : (x >> 1));
          int32_t sx;
 
-         EXBG_Col[x] = MPEG_MapCol(&EXBG.ds, cx, EXBG.fw, &sx) ? (int16_t)sx : -1;
+         EXBGCol.col[x] = MPEG_MapCol(&EXBG.ds, cx, EXBG.fw, &sx) ? (int16_t)sx : -1;
       }
 
-      EXBG.col_w       = (uint16_t)w;
-      EXBG.col_vdp2_hd = vdp2_hd;
-      EXBG.col_valid   = true;
+      EXBGCol.w       = (uint16_t)w;
+      EXBGCol.vdp2_hd = vdp2_hd;
+      EXBGCol.seq     = EXBG.seq;
    }
 
-   return EXBG_Col;
+   return EXBGCol.col;
 }
 
 static void LatchEXBG(void)
 {
-   EXBG.col_valid = false;
+   EXBG.seq++;
    EXBG.active = MPEG_IsPresent() && MPEG_DirectOutput()
               && MPEG_GetDisplayState()->enabled;
    if(!EXBG.active)
@@ -2548,7 +2759,7 @@ static void LatchEXBG(void)
    high definition modes (SET_MODE NSTL/HSTL 704x480) count in those
    finer units.
 */
-static void DrawEXBG(uint64_t *bgbuf, const unsigned w, const uint32_t pix_base_or,
+static void DrawEXBG(struct LineRenderer* const lr, uint64_t *bgbuf, const unsigned w, const uint32_t pix_base_or,
                      const unsigned vdp2_line, const bool field)
 {
    const MPEG_DisplayState *ds = &EXBG.ds;
@@ -2581,7 +2792,7 @@ static void DrawEXBG(uint64_t *bgbuf, const unsigned w, const uint32_t pix_base_
       const uint16_t *src = fb + (size_t)sy * MPEG_MAX_WIDTH;
       const uint8_t  *lsrc = luma ? (luma + (size_t)sy * EXBG.lpitch) : NULL;
       const unsigned trp = ds->trp & MPEG_TRP_MASK;
-      const int16_t *col = EXBG_Cols(w, vdp2_hd);
+      const int16_t *col = EXBG_Cols(lr, w, vdp2_hd);
 
       for(x = 0; x < w; x++)
       {
@@ -2618,7 +2829,7 @@ static void DrawEXBG(uint64_t *bgbuf, const unsigned w, const uint32_t pix_base_
    }
 }
 
-static void (*DrawNBG[2 /*bitmap enable*/][5/*col mode*/][2/*igntp*/][3/*priomode*/][4/*ccmode*/])(const unsigned n, uint64_t* bgbuf, const unsigned w, const uint32_t pix_base_or) =
+static void (*DrawNBG[2 /*bitmap enable*/][5/*col mode*/][2/*igntp*/][3/*priomode*/][4/*ccmode*/])(struct LineRenderer* const lr, const unsigned n, uint64_t* bgbuf, const unsigned w, const uint32_t pix_base_or) =
 {
  DNBG_TBL_AT_BM(0)
  DNBG_TBL_AT_BM(1)
@@ -2700,7 +2911,7 @@ static void (*DrawNBG[2 /*bitmap enable*/][5/*col mode*/][2/*igntp*/][3/*priomod
  tf.AuxMode = (PNCN[n] >> 14) & 1;                                                                                      \
  tf.Supp = (PNCN[n] & 0x3FF); /* Supplement bits when PNDSize == 1 */                                                   \
 /* */                                                                                                                   \
- TileFetcher_NonRot_Start(&tf, n, false, (MPOFN >> (n << 2)) & 0x7, MapRegs[n]);                                                             \
+ TileFetcher_NonRot_Start(lr, &tf, n, false, (MPOFN >> (n << 2)) & 0x7, MapRegs[n]);                                                             \
                                                                                                                        \
  MAKE_SFCODE_LUT((PMODE), (CCMODE), n, sfcode_lut);                                                                     \
                                                                                                                        \
@@ -2790,9 +3001,9 @@ static void (*DrawNBG[2 /*bitmap enable*/][5/*col mode*/][2/*igntp*/][3/*priomod
   else                                                                                                                  \
   {                                                                                                                     \
    if(tf.cellx_xor & 0x7)                                                                                               \
-    DrawCell8_BPP4(bgbuf, tf.pcco, tf.tile_vrb[0], tf.tile_vrb[1], pbor, sfcode_lut, (bool)(IGNTP), (PMODE), (CCMODE), true ); \
+    DrawCell8_BPP4(lr, bgbuf, tf.pcco, tf.tile_vrb[0], tf.tile_vrb[1], pbor, sfcode_lut, (bool)(IGNTP), (PMODE), (CCMODE), true ); \
    else                                                                                                                 \
-    DrawCell8_BPP4(bgbuf, tf.pcco, tf.tile_vrb[0], tf.tile_vrb[1], pbor, sfcode_lut, (bool)(IGNTP), (PMODE), (CCMODE), false); \
+    DrawCell8_BPP4(lr, bgbuf, tf.pcco, tf.tile_vrb[0], tf.tile_vrb[1], pbor, sfcode_lut, (bool)(IGNTP), (PMODE), (CCMODE), false); \
   }                                                                                                                     \
                                                                                                                        \
 /* */                                                                                                                   \
@@ -2807,7 +3018,7 @@ static void (*DrawNBG[2 /*bitmap enable*/][5/*col mode*/][2/*igntp*/][3/*priomod
  T_DrawNBG23_##BPP##_##IGNTP##_##PMODE##_##CCMODE
 
 #define DEFINE_T_DrawNBG23(BPP, IGNTP, PMODE, CCMODE)                                              \
- static void T_DrawNBG23_NAME(BPP, IGNTP, PMODE, CCMODE)(const unsigned n, uint64_t* bgbuf,        \
+ static void T_DrawNBG23_NAME(BPP, IGNTP, PMODE, CCMODE)(struct LineRenderer* const lr, const unsigned n, uint64_t* bgbuf,        \
                                                          const unsigned w,                         \
                                                          const uint32_t pix_base_or)               \
  T_DrawNBG23_BODY(BPP, IGNTP, PMODE, CCMODE)
@@ -2845,7 +3056,7 @@ DNBG23_FN_AT_BPP(8)
 #define DNBG23_TBL_AT_IG(BPP, IGNTP)        { DNBG23_ENUM_PM(DNBG23_TBL_AT_PM, BPP, IGNTP) },
 #define DNBG23_TBL_AT_BPP(BPP)              { DNBG23_ENUM_IG(DNBG23_TBL_AT_IG, BPP) },
 
-static void (*DrawNBG23[2/*col mode*/][2/*igntp*/][3/*priomode*/][4/*ccmode*/])(const unsigned n, uint64_t* bgbuf, const unsigned w, const uint32_t pix_base_or) =
+static void (*DrawNBG23[2/*col mode*/][2/*igntp*/][3/*priomode*/][4/*ccmode*/])(struct LineRenderer* const lr, const unsigned n, uint64_t* bgbuf, const unsigned w, const uint32_t pix_base_or) =
 {
  DNBG23_TBL_AT_BPP(4)
  DNBG23_TBL_AT_BPP(8)
@@ -2865,7 +3076,7 @@ static void (*DrawNBG23[2/*col mode*/][2/*igntp*/][3/*priomode*/][4/*ccmode*/])(
 #undef T_DrawNBG23_NAME
 #undef T_DrawNBG23_BODY
 
-static INLINE uint32_t GetCoeffAddr(const unsigned i, uint32_t offset)
+static INLINE uint32_t GetCoeffAddr(struct LineRenderer* const lr, const unsigned i, uint32_t offset)
 {
  const uint32_t src_mask = (CRKTE ? 0x3FF : 0x3FFFF);
 
@@ -2876,7 +3087,7 @@ static INLINE uint32_t GetCoeffAddr(const unsigned i, uint32_t offset)
  return offset;
 }
 
-static INLINE uint32_t ReadCoeff(const unsigned i, const uint32_t addr)
+static INLINE uint32_t ReadCoeff(struct LineRenderer* const lr, const unsigned i, const uint32_t addr)
 {
  const uint16_t* src = (CRKTE ? &CRAM[0x400] : VRAM);
 
@@ -2904,7 +3115,7 @@ static INLINE uint32_t ReadCoeff(const unsigned i, const uint32_t addr)
  * now named in vdp2_render.h (was an anonymous inline `struct {...}
  * rv[2]` previously), so the function signature can reference it
  * directly without __typeof__. */
-static void SetupRotVars(const struct VDP2Rend_RotVars* rs, const unsigned rbg_w)
+static void SetupRotVars(struct LineRenderer* const lr, const struct VDP2Rend_RotVars* rs, const unsigned rbg_w)
 {
  const uint8_t EffRPMD = ((BGON & 0x20) ? 0 : RPMD);
 
@@ -2914,7 +3125,7 @@ static void SetupRotVars(const struct VDP2Rend_RotVars* rs, const unsigned rbg_w
    LB.rotabsel[x] = RPMD;
  }
  else if(EffRPMD == 3)
-  GetWinRotAB();
+  GetWinRotAB(lr);
 
  //
  //
@@ -2963,7 +3174,7 @@ static void SetupRotVars(const struct VDP2Rend_RotVars* rs, const unsigned rbg_w
   LB.rotv[i].tf.PlaneSize = (PLSZ >> ( 8 + (i << 2))) & 0x3;
   LB.rotv[i].tf.PlaneOver = (PLSZ >> (10 + (i << 2))) & 0x3;
   LB.rotv[i].tf.PlaneOverChar = OVPNR[i];
-  TileFetcher_Rot_Start(&LB.rotv[i].tf, 4 + i, !i && ((CHCTLB >> 9) & 1), (MPOFR >> (i << 2)) & 0x7, RotMapRegs[i]);
+  TileFetcher_Rot_Start(lr, &LB.rotv[i].tf, 4 + i, !i && ((CHCTLB >> 9) & 1), (MPOFR >> (i << 2)) & 0x7, RotMapRegs[i]);
  }
 
  //
@@ -2996,13 +3207,21 @@ static void SetupRotVars(const struct VDP2Rend_RotVars* rs, const unsigned rbg_w
   if(CRKTE)
    bank_tab[0] = bank_tab[1] = bank_tab[2] = bank_tab[3] = true;
 
+#ifdef HAVE_VDP1_HWR
+  if(MDFN_UNLIKELY(WideRot != NULL))
+  {
+   memcpy(lr->WideBankTab, bank_tab, sizeof(bank_tab));
+   lr->WidePerDot = !perdot_mask;
+  }
+#endif
+
   LB.rotv[0].use_coeff = (bool)(KTCTL[0] & 0x1);
   LB.rotv[1].use_coeff = (bool)(KTCTL[1] & 0x1);
 
   uint32_t coeff[2];
 
   for(unsigned i = 0; i < 2; i++)
-   LB.rotv[i].base_coeff = coeff[i] = ReadCoeff(i, GetCoeffAddr(i, rs[i].KAstAccum));
+   LB.rotv[i].base_coeff = coeff[i] = ReadCoeff(lr, i, GetCoeffAddr(lr, i, rs[i].KAstAccum));
 
   // Const-i specialization: when RPMD < 2 SetupRotVars's earlier fill
   // (line 1899) wrote LB.rotabsel[x] = RPMD uniformly across the line.
@@ -3041,11 +3260,11 @@ static void SetupRotVars(const struct VDP2Rend_RotVars* rs, const unsigned rbg_w
    {
     for(unsigned x = 0; MDFN_LIKELY(x < rbg_w); x++)
     {
-     const uint32_t addr = GetCoeffAddr(ci, rs_KA + (x * rs_DK));
+     const uint32_t addr = GetCoeffAddr(lr, ci, rs_KA + (x * rs_DK));
      uint32_t cur_c = 0;
 
      if(bank_tab[addr >> 16])
-      cur_c = ReadCoeff(ci, addr);
+      cur_c = ReadCoeff(lr, ci, addr);
 
      if(wr_lc)
       LB.lc[x] = (cur_c >> 24) & 0x7F;
@@ -3059,10 +3278,10 @@ static void SetupRotVars(const struct VDP2Rend_RotVars* rs, const unsigned rbg_w
 
     for(unsigned x = 0; MDFN_LIKELY(x < rbg_w); x++)
     {
-     const uint32_t addr = GetCoeffAddr(ci, rs_KA + (x * rs_DK));
+     const uint32_t addr = GetCoeffAddr(lr, ci, rs_KA + (x * rs_DK));
 
      if(bank_tab[addr >> 16])
-      cur_c = ReadCoeff(ci, addr);
+      cur_c = ReadCoeff(lr, ci, addr);
 
      if(wr_lc)
       LB.lc[x] = (cur_c >> 24) & 0x7F;
@@ -3076,11 +3295,11 @@ static void SetupRotVars(const struct VDP2Rend_RotVars* rs, const unsigned rbg_w
    for(unsigned x = 0; MDFN_LIKELY(x < rbg_w); x++)
    {
     const unsigned i = ((EffRPMD == 2) ? 0 : LB.rotabsel[x]);
-    const uint32_t addr = GetCoeffAddr(i, rs[i].KAstAccum + (x * rs[i].DKAx));
+    const uint32_t addr = GetCoeffAddr(lr, i, rs[i].KAstAccum + (x * rs[i].DKAx));
 
     coeff[i] &= perdot_mask;
     if(bank_tab[addr >> 16])
-     coeff[i] = ReadCoeff(i, addr);
+     coeff[i] = ReadCoeff(lr, i, addr);
 
     if(KTCTL[i] & 0x10)
      LB.lc[x] = (coeff[i] >> 24) & 0x7F;
@@ -3203,7 +3422,7 @@ static void SetupRotVars(const struct VDP2Rend_RotVars* rs, const unsigned rbg_w
  T_DrawRBG_##BMEN##_##CM##_##IGNTP##_##PMODE##_##CCMODE
 
 #define DEFINE_T_DrawRBG(BMEN, CM, BPP, ISRGB, IGNTP, PMODE, CCMODE)                              \
- static void T_DrawRBG_NAME(BMEN, CM, IGNTP, PMODE, CCMODE)(const bool rn, uint64_t* bgbuf,       \
+ static void T_DrawRBG_NAME(BMEN, CM, IGNTP, PMODE, CCMODE)(struct LineRenderer* const lr, const bool rn, uint64_t* bgbuf,       \
                                                             const unsigned w,                     \
                                                             const uint32_t pix_base_or)           \
  T_DrawRBG_BODY(BMEN, BPP, ISRGB, IGNTP, PMODE, CCMODE)
@@ -3250,7 +3469,7 @@ DRBG_FN_AT_BM(1)
 #define DRBG_TBL_AT_CM(BMEN, CM, BPP, ISRGB)               { DRBG_ENUM_IG(DRBG_TBL_AT_IG, BMEN, CM, BPP, ISRGB) },
 #define DRBG_TBL_AT_BM(BMEN)                               { DRBG_ENUM_CM(DRBG_TBL_AT_CM, BMEN) },
 
-static void (*DrawRBG[2 /*bitmap enable*/][5/*col mode*/][2/*igntp*/][3/*priomode*/][4/*ccmode*/])(const bool rn, uint64_t* bgbuf, const unsigned w, const uint32_t pix_base_or) =
+static void (*DrawRBG[2 /*bitmap enable*/][5/*col mode*/][2/*igntp*/][3/*priomode*/][4/*ccmode*/])(struct LineRenderer* const lr, const bool rn, uint64_t* bgbuf, const unsigned w, const uint32_t pix_base_or) =
 {
  DRBG_TBL_AT_BM(0)
  DRBG_TBL_AT_BM(1)
@@ -3389,7 +3608,7 @@ static void (*DrawRBG[2 /*bitmap enable*/][5/*col mode*/][2/*igntp*/][3/*priomod
 
 #define DEFINE_T_DrawRBG_CAB(BMEN, CM, BPP, ISRGB, IGNTP, PMODE, CCMODE)                              \
  static void T_DrawRBG_CAB_NAME(BMEN, CM, IGNTP, PMODE, CCMODE)(                                      \
-   const bool rn, const unsigned const_ab,                                                            \
+   struct LineRenderer* const lr, const bool rn, const unsigned const_ab,                                                            \
    uint64_t* bgbuf, const unsigned w, const uint32_t pix_base_or)                                         \
  T_DrawRBG_CAB_BODY(BMEN, BPP, ISRGB, IGNTP, PMODE, CCMODE)
 
@@ -3438,7 +3657,7 @@ DRBG_FN_AT_BM(1)
 #define DRBG_TBL_AT_CM(BMEN, CM, BPP, ISRGB)               { DRBG_ENUM_IG(DRBG_TBL_AT_IG, BMEN, CM, BPP, ISRGB) },
 #define DRBG_TBL_AT_BM(BMEN)                               { DRBG_ENUM_CM(DRBG_TBL_AT_CM, BMEN) },
 
-static void (*DrawRBG_ConstAB[2 /*bitmap enable*/][5 /*col mode*/][2 /*igntp*/][3 /*priomode*/][4 /*ccmode*/])(const bool rn, const unsigned const_ab, uint64_t* bgbuf, const unsigned w, const uint32_t pix_base_or) =
+static void (*DrawRBG_ConstAB[2 /*bitmap enable*/][5 /*col mode*/][2 /*igntp*/][3 /*priomode*/][4 /*ccmode*/])(struct LineRenderer* const lr, const bool rn, const unsigned const_ab, uint64_t* bgbuf, const unsigned w, const uint32_t pix_base_or) =
 {
  DRBG_TBL_AT_BM(0)
  DRBG_TBL_AT_BM(1)
@@ -3509,9 +3728,9 @@ static void (*DrawRBG_ConstAB[2 /*bitmap enable*/][5 /*col mode*/][2 /*igntp*/][
 #define DOUBLEIZE_U64(ptr, orig_len) DOUBLEIZE_BODY(uint64_t, (ptr), (orig_len))
 #define DOUBLEIZE_U8(ptr,  orig_len) DOUBLEIZE_BODY(uint8_t,  (ptr), (orig_len))
 
-static void RBGPP(const unsigned layer, uint64_t* buf, const unsigned rbg_w)
+static void RBGPP(struct LineRenderer* const lr, const unsigned layer, uint64_t* buf, const unsigned rbg_w)
 {
- ApplyHMosaic(layer, buf, rbg_w);
+ ApplyHMosaic(lr, layer, buf, rbg_w);
 
  for(unsigned i = 0; i < rbg_w; i++)
  {
@@ -3526,11 +3745,11 @@ static void RBGPP(const unsigned layer, uint64_t* buf, const unsigned rbg_w)
  if(HRes & 0x2)
   DOUBLEIZE_U64(buf, rbg_w);
 
- ApplyWin(layer, buf);
+ ApplyWin(lr, layer, buf);
 }
 
 // Call before DrawSpriteData()
-static INLINE void MakeSpriteCCLUT(void)
+static INLINE void MakeSpriteCCLUT(struct LineRenderer* const lr)
 {
  const bool cce = ((CCCTL >> 6) & 1);
 
@@ -3793,7 +4012,7 @@ static INLINE void MakeSpriteCCLUT(void)
  T_DrawSpriteData_##HIRES##_##TPSS##_##SPCTL
 
 #define DEFINE_T_DrawSpriteData(HIRES, TPSS, SPCTL)                                                            \
- static void T_DrawSpriteData_NAME(HIRES, TPSS, SPCTL)(const uint16_t* __restrict__ vdp1sb,                     \
+ static void T_DrawSpriteData_NAME(HIRES, TPSS, SPCTL)(struct LineRenderer* const lr, const uint16_t* __restrict__ vdp1sb,                     \
                                                        const bool vdp1_hires8,                                  \
                                                        unsigned w)                                              \
  T_DrawSpriteData_BODY(HIRES, TPSS, SPCTL)
@@ -3830,7 +4049,7 @@ DSD_FN_AT_HIRES(1)
 #define DSD_TBL_AT_TPSS(HIRES, TPSS)       { DSD_ENUM_SP(DSD_TBL_AT_SP, HIRES, TPSS) },
 #define DSD_TBL_AT_HIRES(HIRES)            { DSD_ENUM_TPSS(DSD_TBL_AT_TPSS, HIRES) },
 
-static void (*DrawSpriteData[2][2][0x40])(const uint16_t* vdp1sb, const bool vdp1_hires8, unsigned w) =
+static void (*DrawSpriteData[2][2][0x40])(struct LineRenderer* const lr, const uint16_t* vdp1sb, const bool vdp1_hires8, unsigned w) =
 {
  DSD_TBL_AT_HIRES(0)
  DSD_TBL_AT_HIRES(1)
@@ -4263,7 +4482,7 @@ static MDFN_FORCE_INLINE uint32_t MixIt_coloroffs_rgb24(uint32_t rgb_tmp,
  T_MixIt_##DUALEN##_##SPECIAL##_##CCRTMD##_##CCMD
 
 #define DEFINE_T_MixIt(DUALEN, SPECIAL, CCRTMD, CCMD)                                                          \
- static void T_MixIt_NAME(DUALEN, SPECIAL, CCRTMD, CCMD)(uint32_t* target, const unsigned vdp2_line,            \
+ static void T_MixIt_NAME(DUALEN, SPECIAL, CCRTMD, CCMD)(struct LineRenderer* const lr, uint32_t* target, const unsigned vdp2_line,            \
                                                          const unsigned w, const uint32_t back_rgb24,           \
                                                          const uint64_t* blursrc)                               \
  T_MixIt_BODY(DUALEN, SPECIAL, CCRTMD, CCMD)
@@ -4304,7 +4523,7 @@ DMI_FN_AT_DUALEN(1)
 #define DMI_TBL_AT_SPECIAL(DUALEN, SPECIAL)             { DMI_ENUM_CCRTMD(DMI_TBL_AT_CCRTMD, DUALEN, SPECIAL) },
 #define DMI_TBL_AT_DUALEN(DUALEN)                       { DMI_ENUM_SPECIAL(DMI_TBL_AT_SPECIAL, DUALEN) },
 
-static void (*MixIt[2][7][2][2])(uint32_t* target, const unsigned vdp2_line, const unsigned w, const uint32_t back_rgb24, const uint64_t* blursrc) =
+static void (*MixIt[2][7][2][2])(struct LineRenderer* const lr, uint32_t* target, const unsigned vdp2_line, const unsigned w, const uint32_t back_rgb24, const uint64_t* blursrc) =
 {
  DMI_TBL_AT_DUALEN(0)
  DMI_TBL_AT_DUALEN(1)
@@ -4330,200 +4549,34 @@ static void (*MixIt[2][7][2][2])(uint32_t* target, const unsigned vdp2_line, con
  * Enlarged output: the VDP1 GPU renderer's enlarged sprite rows mixed with
  * the other layers, once per output row (DrawLineWide()).
  *
+ * Likewise for the rotation layers drawn at the output's resolution
+ * (vdp2_rot_hires.inc), with or without enlarged sprite rows.
+ *
  * MixIt() is a function of each pixel's own entries in the line buffers
  * (gradation, which also reads the neighbours, isn't drawn this way), and
  * the sprite window test depends only on the sprite data and x.  So an
  * output pixel whose enlarged sprite word equals the word the 1x line has
  * at that position comes out exactly as that pixel of the 1x line, and is
  * copied from it; so is one whose word was already mixed for the same 1x
- * pixel in an earlier row.  The others are gathered into the start of the
+ * pixel in an earlier row, and one whose word is that of the row above
+ * keeps that row's pixel.  With enlarged rotation layers, their pixels have
+ * to be the same too, or be hidden.  The others are gathered into the start of the
  * line buffers, with the other layers' entries of their 1x pixel, mixed in
  * one go by the same MixIt(), and put in place.  The sprite window's effect
  * on the other layers stays as worked out for the 1x line.
  */
-typedef void (*MixItFn)(uint32_t* target, const unsigned vdp2_line, const unsigned w, const uint32_t back_rgb24, const uint64_t* blursrc);
+typedef void (*MixItFn)(struct LineRenderer* const lr, uint32_t* target, const unsigned vdp2_line, const unsigned w, const uint32_t back_rgb24, const uint64_t* blursrc);
 
 extern retro_log_printf_t log_cb;
 
-/* Copies of the 1x line buffers of the other layers. */
-static struct
-{
- uint64_t rbg0[704];
- uint64_t nbg[4][704];
- uint8_t lc[704];
-} WideBak;
-
-/* Entries to mix: sprite word, 1x pixel, output pixel, result. */
-static struct
-{
- uint16_t word[LB_W];
- uint16_t i[LB_W];
- uint16_t j[LB_W];
- uint32_t out[LB_W];
-
- /* Output pixels with the same 1x pixel and sprite word as the entry
-  * listed just before them in the same row: where they go, and which
-  * entry. */
- uint16_t dup_j[LB_W];
- uint16_t dup_m[LB_W];
- unsigned dup_count;
-} WideComp;
-
-/* Per 1x pixel of the line: the last sprite word mixed for it in an
- * earlier row (0x10000: none yet), and the result. */
-static struct
-{
- uint32_t word[704];
- uint32_t out[704];
-} WideCache;
-
-/* What ApplyWin() would do to the sprite layer, as AND masks, per 1x pixel
- * and sprite window bit. */
-static uint64_t WideWinMask[704][2];
-
-/* Mesh mixed by halves (mesh_blend): the output pixels of a row and which
- * pair of entries each takes; and per 1x pixel, the last pair of sprite
- * words mixed for it (1 << 32 | first | second << 16; 0: none yet) and the
- * result, as WideCache. */
-static struct
-{
- uint16_t j[LB_W];
- uint16_t m[LB_W];
- uint64_t key[704];
- uint32_t out[704];
-} WideMB;
-
-/*
- * One output row: output pixels whose sprite word is the 1x line's at that
- * position get the 1x line's mixed pixel, and likewise for a word already
- * mixed for that position in an earlier row; the others are listed in
- * WideComp (repeats within the row separately).  Returns how many were
- * listed.  Specialised per scale (OS) and for 704-wide modes (HR), where
- * VDP2 shows each sprite word twice.
- */
-#define WIDE_GATHER_BODY(OS, HR)                                              \
-{                                                                             \
- unsigned k = 0;                                                              \
- unsigned i;                                                                  \
-                                                                              \
- for(i = 0; i < w; i++)                                                       \
- {                                                                            \
-  const unsigned j0 = i * (OS);                                               \
-  const uint16_t ref = sw_spr[i >> (HR)];                                     \
-  const uint32_t m1 = mixed1x[i];                                             \
-  unsigned s;                                                                 \
-                                                                              \
-  if((OS) == 4 && !(HR))                                                      \
-  {                                                                           \
-   /* Common case: four words at once. */                                     \
-   uint64_t v4;                                                               \
-                                                                              \
-   memcpy(&v4, &src[j0], sizeof(v4));                                         \
-   if(MDFN_LIKELY(v4 == ref * (uint64_t)0x0001000100010001ULL))               \
-   {                                                                          \
-    const uint64_t m2 = m1 * (uint64_t)0x0000000100000001ULL;                 \
-                                                                              \
-    memcpy(&wt[j0 + 0], &m2, sizeof(m2));                                     \
-    memcpy(&wt[j0 + 2], &m2, sizeof(m2));                                     \
-    continue;                                                                 \
-   }                                                                          \
-  }                                                                           \
-  else if((OS) == 4 && (HR))                                                  \
-  {                                                                           \
-   /* Four output pixels, two sprite words. */                                \
-   uint32_t v2;                                                               \
-                                                                              \
-   memcpy(&v2, &src[j0 >> 1], sizeof(v2));                                    \
-   if(MDFN_LIKELY(v2 == ref * (uint32_t)0x00010001U))                         \
-   {                                                                          \
-    const uint64_t m2 = m1 * (uint64_t)0x0000000100000001ULL;                 \
-                                                                              \
-    memcpy(&wt[j0 + 0], &m2, sizeof(m2));                                     \
-    memcpy(&wt[j0 + 2], &m2, sizeof(m2));                                     \
-    continue;                                                                 \
-   }                                                                          \
-  }                                                                           \
-  else                                                                        \
-  {                                                                           \
-   bool all = true;                                                           \
-                                                                              \
-   for(s = 0; s < (OS); s++)                                                  \
-    all &= (src[(j0 + s) >> (HR)] == ref);                                    \
-                                                                              \
-   if(MDFN_LIKELY(all))                                                       \
-   {                                                                          \
-    for(s = 0; s < (OS); s++)                                                 \
-     wt[j0 + s] = m1;                                                         \
-    continue;                                                                 \
-   }                                                                          \
-  }                                                                           \
-                                                                              \
-  for(s = 0; s < (OS); s++)                                                   \
-  {                                                                           \
-   const unsigned j = j0 + s;                                                 \
-   const uint16_t v = src[j >> (HR)];                                         \
-                                                                              \
-   if(v == ref)                                                               \
-    wt[j] = m1;                                                               \
-   else if(v == WideCache.word[i])                                            \
-    wt[j] = WideCache.out[i];                                                 \
-   else if(k && WideComp.i[k - 1] == i && WideComp.word[k - 1] == v)          \
-   {                                                                          \
-    WideComp.dup_j[WideComp.dup_count] = j;                                   \
-    WideComp.dup_m[WideComp.dup_count] = k - 1;                               \
-    WideComp.dup_count++;                                                     \
-   }                                                                          \
-   else                                                                       \
-   {                                                                          \
-    WideComp.word[k] = v;                                                     \
-    WideComp.i[k] = i;                                                        \
-    WideComp.j[k] = j;                                                        \
-    k++;                                                                      \
-   }                                                                          \
-  }                                                                           \
- }                                                                            \
-                                                                              \
- return k;                                                                    \
-}
-
-#define WIDE_GATHER_NAME(OS, HR) WideGather_##OS##_##HR
-#define DEFINE_WIDE_GATHER(OS, HR)                                                                     \
- static unsigned WIDE_GATHER_NAME(OS, HR)(const uint16_t* const src, const uint16_t* const sw_spr,     \
-                                          const uint32_t* const mixed1x, uint32_t* const wt,          \
-                                          const unsigned w)                                           \
- WIDE_GATHER_BODY(OS, HR)
-
-DEFINE_WIDE_GATHER(2, 0) DEFINE_WIDE_GATHER(2, 1)
-DEFINE_WIDE_GATHER(3, 0) DEFINE_WIDE_GATHER(3, 1)
-DEFINE_WIDE_GATHER(4, 0) DEFINE_WIDE_GATHER(4, 1)
-DEFINE_WIDE_GATHER(5, 0) DEFINE_WIDE_GATHER(5, 1)
-DEFINE_WIDE_GATHER(6, 0) DEFINE_WIDE_GATHER(6, 1)
-DEFINE_WIDE_GATHER(7, 0) DEFINE_WIDE_GATHER(7, 1)
-DEFINE_WIDE_GATHER(8, 0) DEFINE_WIDE_GATHER(8, 1)
-
-static unsigned (*const WideGatherTab[OUT_SCALE_MAX - 1][2])(const uint16_t* const src, const uint16_t* const sw_spr, const uint32_t* const mixed1x, uint32_t* const wt, const unsigned w) =
-{
- { WIDE_GATHER_NAME(2, 0), WIDE_GATHER_NAME(2, 1) },
- { WIDE_GATHER_NAME(3, 0), WIDE_GATHER_NAME(3, 1) },
- { WIDE_GATHER_NAME(4, 0), WIDE_GATHER_NAME(4, 1) },
- { WIDE_GATHER_NAME(5, 0), WIDE_GATHER_NAME(5, 1) },
- { WIDE_GATHER_NAME(6, 0), WIDE_GATHER_NAME(6, 1) },
- { WIDE_GATHER_NAME(7, 0), WIDE_GATHER_NAME(7, 1) },
- { WIDE_GATHER_NAME(8, 0), WIDE_GATHER_NAME(8, 1) },
-};
-
-#undef DEFINE_WIDE_GATHER
-#undef WIDE_GATHER_NAME
-#undef WIDE_GATHER_BODY
-
 /* WideBrute: every output pixel of the row listed, nothing copied. */
-static unsigned WideGatherAll(const uint16_t* const src, const unsigned ww, const unsigned os, const unsigned hr)
+static unsigned WideGatherAll(struct LineRenderer* const lr, const uint16_t* const src, const unsigned ww, const unsigned os, const unsigned hr)
 {
  unsigned j;
 
  for(j = 0; j < ww; j++)
  {
-  WideComp.word[j] = src[j >> hr];
+  WideComp.word[j] = src ? src[j >> hr] : 0;
   WideComp.i[j] = j / os;
   WideComp.j[j] = j;
  }
@@ -4531,7 +4584,9 @@ static unsigned WideGatherAll(const uint16_t* const src, const unsigned ww, cons
  return ww;
 }
 
-static void MakeWinMasks(const unsigned wlayer, const unsigned w)
+/* What ApplyWin() would do to a layer's pixels, as AND masks, per 1x pixel
+ * and sprite window bit. */
+static void MakeWinMasks(struct LineRenderer* const lr, const unsigned wlayer, const unsigned w, uint64_t (*const out)[2])
 {
  unsigned x = 0;
  unsigned piece;
@@ -4547,8 +4602,8 @@ static void MakeWinMasks(const unsigned wlayer, const unsigned w)
   xmet[0] = ((x >= Window[0].CurXStart) & (x <= Window[0].CurXEnd));
   xmet[1] = ((x >= Window[1].CurXStart) & (x <= Window[1].CurXEnd));
 
-  GetCWV(WinControl[wlayer], xmet, cwv);
-  GetCWV(WinControl[WINLAYER_CC], xmet, cc_cwv);
+  GetCWV(lr, WinControl[wlayer], xmet, cwv);
+  GetCWV(lr, WinControl[WINLAYER_CC], xmet, cc_cwv);
 
   if(!((cwv[0] ^ cwv[1]) | (cc_cwv[0] ^ cc_cwv[1])))
   {
@@ -4583,8 +4638,8 @@ static void MakeWinMasks(const unsigned wlayer, const unsigned w)
 
   for(; MDFN_LIKELY(x < bound); x++)
   {
-   WideWinMask[x][0] = masks[0];
-   WideWinMask[x][1] = masks[1];
+   out[x][0] = masks[0];
+   out[x][1] = masks[1];
   }
 
   if(x < WinPieces[piece])
@@ -4592,38 +4647,158 @@ static void MakeWinMasks(const unsigned wlayer, const unsigned w)
  }
 
  for(; x < w; x++)
-  WideWinMask[x][0] = WideWinMask[x][1] = ~(uint64_t)0;
+  out[x][0] = out[x][1] = ~(uint64_t)0;
 }
 
-/* Mixes entries [0, cnt) of WideComp into WideComp.out[]. */
-static void WideMixEntries(const unsigned cnt, const MixItFn mix, const unsigned vdp2_line, const uint32_t back_rgb24, const uint64_t* blursrc)
+#include "vdp2_rot_hires.inc"
+
+/* Before the first output row of a line: what's in the "last row" is the 1x
+ * line, enlarged. */
+static void WideRowInit(struct LineRenderer* const lr, const uint16_t* const sw_spr, const uint32_t* const mixed1x, const unsigned w, const unsigned os, const unsigned hr)
+{
+ uint16_t* word = WideRefWord;
+ uint32_t* pix = WideRowPix;
+ unsigned x, i, s;
+
+ for(x = 0; x < (w >> hr); x++)
+ {
+  for(s = 0; s < os; s++)
+   *(word++) = sw_spr[x];
+ }
+ memcpy(WideRowWord, WideRefWord, ((w * os) >> hr) * sizeof(uint16_t));
+
+ for(i = 0; i < w; i++)
+ {
+  for(s = 0; s < os; s++)
+   *(pix++) = mixed1x[i];
+ }
+}
+
+/*
+ * One output row: output pixels whose sprite word is the same as in the row
+ * before keep their mixed pixel in WideRowPix.  Of the others, those with
+ * the 1x line's word at that position get the 1x line's mixed pixel, and
+ * likewise for a word already mixed for that position in an earlier row; the
+ * rest are listed in WideComp (repeats within the row separately).  Returns
+ * how many were listed.  Specialised per scale (os) and for 704-wide modes
+ * (hr), where VDP2 shows each sprite word twice.
+ */
+static MDFN_FORCE_INLINE unsigned WideGatherBody(struct LineRenderer* const lr, const uint16_t* const src, const uint16_t* const sw_spr,
+                                                 const uint32_t* const mixed1x, const unsigned w, const unsigned os, const unsigned hr)
+{
+ const unsigned sw = (w * os) >> hr;	/* Always a multiple of 16. */
+ unsigned k = 0;
+ unsigned x0;
+
+ for(x0 = 0; x0 < sw; x0 += 16)
+ {
+  uint32_t diff;
+
+  for(diff = WideDiff16(&src[x0], &WideRowWord[x0]); diff; diff &= diff - 1)
+  {
+   const unsigned x = x0 + (unsigned)compat_ctz(diff);
+   const uint16_t v = src[x];
+   const uint16_t ref = sw_spr[x / os];
+   unsigned s;
+
+   WideRowWord[x] = v;
+
+   for(s = 0; s <= hr; s++)
+   {
+    const unsigned j = (x << hr) + s;
+    const unsigned i = j / os;
+
+    if(v == ref)
+     WideRowPix[j] = mixed1x[i];
+    else if(v == WideCache.word[i])
+     WideRowPix[j] = WideCache.out[i];
+    else if(k && WideComp.i[k - 1] == i && WideComp.word[k - 1] == v)
+    {
+     WideComp.dup_j[WideComp.dup_count] = j;
+     WideComp.dup_m[WideComp.dup_count] = k - 1;
+     WideComp.dup_count++;
+    }
+    else
+    {
+     WideComp.word[k] = v;
+     WideComp.i[k] = i;
+     WideComp.j[k] = j;
+     k++;
+    }
+   }
+  }
+ }
+
+ return k;
+}
+
+#define WIDE_GATHER_NAME(OS, HR) WideGather_##OS##_##HR
+#define DEFINE_WIDE_GATHER(OS, HR)                                                                                                      \
+ static unsigned WIDE_GATHER_NAME(OS, HR)(struct LineRenderer* const lr, const uint16_t* const src, const uint16_t* const sw_spr,       \
+                                          const uint32_t* const mixed1x, const unsigned w)                                              \
+ {                                                                                                                                      \
+  return WideGatherBody(lr, src, sw_spr, mixed1x, w, OS, HR);                                                                           \
+ }
+
+DEFINE_WIDE_GATHER(2, 0) DEFINE_WIDE_GATHER(2, 1)
+DEFINE_WIDE_GATHER(3, 0) DEFINE_WIDE_GATHER(3, 1)
+DEFINE_WIDE_GATHER(4, 0) DEFINE_WIDE_GATHER(4, 1)
+DEFINE_WIDE_GATHER(5, 0) DEFINE_WIDE_GATHER(5, 1)
+DEFINE_WIDE_GATHER(6, 0) DEFINE_WIDE_GATHER(6, 1)
+DEFINE_WIDE_GATHER(7, 0) DEFINE_WIDE_GATHER(7, 1)
+DEFINE_WIDE_GATHER(8, 0) DEFINE_WIDE_GATHER(8, 1)
+
+static unsigned (*const WideGatherTab[OUT_SCALE_MAX - 1][2])(struct LineRenderer* const lr, const uint16_t* const src, const uint16_t* const sw_spr, const uint32_t* const mixed1x, const unsigned w) =
+{
+ { WIDE_GATHER_NAME(2, 0), WIDE_GATHER_NAME(2, 1) },
+ { WIDE_GATHER_NAME(3, 0), WIDE_GATHER_NAME(3, 1) },
+ { WIDE_GATHER_NAME(4, 0), WIDE_GATHER_NAME(4, 1) },
+ { WIDE_GATHER_NAME(5, 0), WIDE_GATHER_NAME(5, 1) },
+ { WIDE_GATHER_NAME(6, 0), WIDE_GATHER_NAME(6, 1) },
+ { WIDE_GATHER_NAME(7, 0), WIDE_GATHER_NAME(7, 1) },
+ { WIDE_GATHER_NAME(8, 0), WIDE_GATHER_NAME(8, 1) },
+};
+
+#undef DEFINE_WIDE_GATHER
+#undef WIDE_GATHER_NAME
+
+/* Mixes entries [0, cnt) of WideComp into WideComp.out[].  Without enlarged
+ * sprite data (sprites false), with the 1x line's sprite pixels. */
+static void WideMixEntries(struct LineRenderer* const lr, const unsigned cnt, const bool sprites, const MixItFn mix, const unsigned vdp2_line, const uint32_t back_rgb24, const uint64_t* blursrc)
 {
  unsigned m;
 
- DrawSpriteData[0][(SDCTL >> 8) & 0x1][SPCTL_Low](WideComp.word, false, cnt);
+ if(sprites)
+  DrawSpriteData[0][(SDCTL >> 8) & 0x1][SPCTL_Low](lr, WideComp.word, false, cnt);
 
  for(m = 0; m < cnt; m++)
  {
   const unsigned i = WideComp.i[m];
   unsigned n;
 
-  LB.spr[m] &= WideWinMask[i][(LB.spr[m] >> PIX_SWBIT_SHIFT) & 1];
+  if(sprites)
+   LB.spr[m] &= WideWinMask[i][(LB.spr[m] >> PIX_SWBIT_SHIFT) & 1];
+  else
+   LB.spr[m] = WideBak.spr[i];
   LB.rbg0[m] = WideBak.rbg0[i];
   LB.lc[m] = WideBak.lc[i];
   for(n = 0; n < 4; n++)
    LB.nbg[n][8 + m] = WideBak.nbg[n][i];
  }
 
- mix(WideComp.out, vdp2_line, cnt, back_rgb24, blursrc);
+ if(WideRot && WideRot->act_count)
+  WideRotPutPix(lr, cnt);
+
+ mix(lr, WideComp.out, vdp2_line, cnt, back_rgb24, blursrc);
 }
 
 /* Mixes the n pairs of mesh entries listed, averages each pair, and puts
  * the results at the q output pixels listed in WideMB. */
-static void WideMeshFlush(uint32_t* const wt, const unsigned n, const unsigned q, const MixItFn mix, const unsigned vdp2_line, const uint32_t back_rgb24, const uint64_t* blursrc)
+static void WideMeshFlush(struct LineRenderer* const lr, uint32_t* const wt, const unsigned n, const unsigned q, const MixItFn mix, const unsigned vdp2_line, const uint32_t back_rgb24, const uint64_t* blursrc)
 {
  unsigned m, e;
 
- WideMixEntries(n * 2, mix, vdp2_line, back_rgb24, blursrc);
+ WideMixEntries(lr, n * 2, true, mix, vdp2_line, back_rgb24, blursrc);
 
  for(m = 0; m < n; m++)
  {
@@ -4644,11 +4819,12 @@ static void WideMeshFlush(uint32_t* const wt, const unsigned n, const unsigned q
 #define WIDE_MARKED(mrow, x) (((mrow)[(x) >> 4] >> ((x) & 0xF)) & 1)
 
 /*
- * Draws line out_line as OutScale output rows from the enlarged sprite
- * rows, into the surface at original x position xoffs (the span the 1x line
+ * Draws line out_line as OutScale output rows from the enlarged sprite rows
+ * ('sprites': if the line has any) and rotation layers (WideRot->act), into
+ * the surface at original x position xoffs (the span the 1x line
  * was mixed into, w pixels; mixed1x is that mix).  Call right after the 1x
  * mix, with the line buffers as it left them.  Returns false, having drawn
- * nothing, if there are no enlarged rows to draw from.
+ * nothing, if there is nothing enlarged to draw from.
  *
  * Which enlarged row each output row takes: in a double-density interlaced
  * frame, a VDP1 framebuffer line is shown in both lines of a pair (output
@@ -4659,9 +4835,13 @@ static void WideMeshFlush(uint32_t* const wt, const unsigned n, const unsigned q
  * rows in the even line, the bottom half in the odd one.  Otherwise row r.
  * With 'pair' (deinterlacing off, which shows this line in both lines of
  * the pair), the other line of the pair is drawn as well, from its half.
+ *
+ * Rotation layers likewise: where the picture has the lines of both fields in
+ * between each other, line L's row r is ((L & 1) * OutScale + r) output rows
+ * of the 2 * OutScale down from the field's line to its next.
  */
-static bool DrawLineWide(const uint16_t out_line, const uint16_t vdp2_line, const unsigned w, const unsigned xoffs, const uint32_t* const mixed1x,
-                         const MixItFn mix, const uint32_t back_rgb24, const uint64_t* blursrc, const bool pair)
+static bool DrawLineWide(struct LineRenderer* const lr, const uint16_t out_line, const uint16_t vdp2_line, const unsigned w, const unsigned xoffs, const uint32_t* const mixed1x,
+                         const MixItFn mix, const uint32_t back_rgb24, const uint64_t* blursrc, const bool pair, const bool sprites, const bool rbgdualen)
 {
  const unsigned os = OutScale;
  const unsigned hr = (HRes & 0x2) >> 1;
@@ -4671,26 +4851,41 @@ static bool DrawLineWide(const uint16_t out_line, const uint16_t vdp2_line, cons
  unsigned ws = 0;
  size_t wpitch = 0;
  size_t mask_offs = 0;
- const uint16_t* wrows;
+ const uint16_t* wrows = NULL;
  const uint32_t* prev_wt = NULL;
  const uint16_t* prev_src = NULL;
  const bool spread = espec->InterlaceOn && (InterlaceMode == IM_DOUBLE) && (ConsumerDeinterlaceMode != VDP2_DEINT_BOB);
+ const unsigned acts = WideRot ? WideRot->act_count : 0;
+ const bool rot_spread = espec->InterlaceOn && (ConsumerDeinterlaceMode != VDP2_DEINT_BOB) && (spread || ConsumerDeinterlaceMode != VDP2_DEINT_OFF);
  const int32_t rect_end = espec->DisplayRect.y + espec->DisplayRect.h;
  unsigned r, i, n, t, nl;
 
  if((size_t)(xoffs + w) * os > (size_t)espec->surface->w || ww > LB_W)
   return false;
 
- wrows = VDP1_HWR_DisplayRows(LIB[vdp2_line].vdp1_wide_seq, vdp2_line & 0xFF, &ws, &wpitch, &mask_offs);
+ if(sprites)
+  wrows = VDP1_HWR_DisplayRows(LIB[vdp2_line].vdp1_wide_seq, vdp2_line & 0xFF, &ws, &wpitch, &mask_offs);
 
  if(!wrows || ws != os)
-  return false;
+ {
+  wrows = NULL;
+  mask_offs = 0;
+
+  if(!acts)
+   return false;
+ }
 
  memcpy(WideBak.rbg0, LB.rbg0, w * sizeof(uint64_t));
  memcpy(WideBak.lc, LB.lc, w * sizeof(uint8_t));
  for(n = 0; n < 4; n++)
   memcpy(WideBak.nbg[n], LB.nbg[n] + 8, w * sizeof(uint64_t));
- MakeWinMasks(WINLAYER_SPRITE, w);
+ if(!wrows)
+  memcpy(WideBak.spr, LB.spr, w * sizeof(uint64_t));
+ MakeWinMasks(lr, WINLAYER_SPRITE, w, WideWinMask);
+
+ if(acts)
+  WideRotPrepareMix(lr, w, rbgdualen);
+ WideRowInit(lr, sw_spr, mixed1x, w, os, hr);
 
  for(i = 0; i < w; i++)
   WideCache.word[i] = 0x10000;
@@ -4708,7 +4903,7 @@ static bool DrawLineWide(const uint16_t out_line, const uint16_t vdp2_line, cons
   const unsigned line = t < os ? out_line : (out_line ^ 1u);
   const unsigned sub = spread ? (((line & 1) * os + (t % os)) >> 1) : (t % os);
   uint32_t* const row = MDFN_Surface_Line(espec->surface, (int32_t)(line * os + t % os), SpillRow);
-  const uint16_t* const src = wrows + sub * wpitch;
+  const uint16_t* const src = wrows ? (wrows + sub * wpitch) : NULL;
   uint32_t* wt;
   unsigned k, m, d;
 
@@ -4725,7 +4920,7 @@ static bool DrawLineWide(const uint16_t out_line, const uint16_t vdp2_line, cons
   wt = row + (size_t)xoffs * os;
 
   /* Same sprite data as the row above gives the same pixels. */
-  if(prev_wt && !WideBrute && (src == prev_src || (!memcmp(src, prev_src, sw * sizeof(uint16_t)) &&
+  if(prev_wt && !acts && !WideBrute && (src == prev_src || (!memcmp(src, prev_src, sw * sizeof(uint16_t)) &&
      (!mask_offs || !memcmp(src + mask_offs, prev_src + mask_offs, ((sw + 15) / 16) * sizeof(uint16_t))))))
   {
    memcpy(wt, prev_wt, ww * sizeof(uint32_t));
@@ -4736,27 +4931,42 @@ static bool DrawLineWide(const uint16_t out_line, const uint16_t vdp2_line, cons
   prev_src = src;
 
   WideComp.dup_count = 0;
-  if(MDFN_UNLIKELY(WideBrute))
-   k = WideGatherAll(src, ww, os, hr);
+  if(MDFN_UNLIKELY(acts != 0))
+  {
+   const unsigned den = rot_spread ? (2 * os) : os;
+   const unsigned q = rot_spread ? ((line & 1) * os + r) : r;
+
+   if(MDFN_UNLIKELY(WideBrute))
+   {
+    WideRotDrawAll(lr, w, q, den, os, hr);
+    k = WideGatherAll(lr, src, ww, os, hr);
+   }
+   else
+    k = WideRotGatherTab[os - 2][hr][acts - 1](lr, src, mask_offs ? (src + mask_offs) : NULL, mixed1x, w, q, den);
+  }
+  else if(MDFN_UNLIKELY(WideBrute))
+   k = WideGatherAll(lr, src, ww, os, hr);
   else
-   k = WideGatherTab[os - 2][hr](src, sw_spr, mixed1x, wt, w);
+   k = WideGatherTab[os - 2][hr](lr, src, sw_spr, mixed1x, w);
 
   if(k)
   {
-   WideMixEntries(k, mix, vdp2_line, back_rgb24, blursrc);
+   WideMixEntries(lr, k, wrows != NULL, mix, vdp2_line, back_rgb24, blursrc);
 
    for(m = 0; m < k; m++)
    {
     const unsigned ci = WideComp.i[m];
 
-    wt[WideComp.j[m]] = WideComp.out[m];
+    WideRowPix[WideComp.j[m]] = WideComp.out[m];
     WideCache.word[ci] = WideComp.word[m];
     WideCache.out[ci] = WideComp.out[m];
    }
 
    for(d = 0; d < WideComp.dup_count; d++)
-    wt[WideComp.dup_j[d]] = WideComp.out[WideComp.dup_m[d]];
+    WideRowPix[WideComp.dup_j[d]] = WideComp.out[WideComp.dup_m[d]];
   }
+
+  memcpy(wt, WideRowPix, ww * sizeof(uint32_t));
 
   /*
    * mesh_blend: meshes the GPU renderer couldn't mix itself (palette
@@ -4810,17 +5020,18 @@ static bool DrawLineWide(const uint16_t out_line, const uint16_t vdp2_line, cons
       const unsigned mi = j / os;
       const uint64_t key = ((uint64_t)1 << 32) | a | ((uint32_t)b << 16);
 
-      if(!WideBrute && WideMB.key[mi] == key)
+      if(!WideBrute && !acts && WideMB.key[mi] == key)
       {
        wt[j] = WideMB.out[mi];
        continue;
       }
 
-      if(!np || WideComp.i[np * 2 - 2] != mi || WideComp.word[np * 2 - 2] != a || WideComp.word[np * 2 - 1] != b)
+      if(!np || WideComp.i[np * 2 - 2] != mi || WideComp.word[np * 2 - 2] != a || WideComp.word[np * 2 - 1] != b ||
+         (acts && !WideRotSamePix(lr, WideComp.j[np * 2 - 2], j)))
       {
        if(np == max_pairs)
        {
-        WideMeshFlush(wt, np, q, mix, vdp2_line, back_rgb24, blursrc);
+        WideMeshFlush(lr, wt, np, q, mix, vdp2_line, back_rgb24, blursrc);
         np = 0;
         q = 0;
        }
@@ -4829,6 +5040,8 @@ static bool DrawLineWide(const uint16_t out_line, const uint16_t vdp2_line, cons
        WideComp.word[np * 2 + 1] = b;
        WideComp.i[np * 2 + 0] = mi;
        WideComp.i[np * 2 + 1] = mi;
+       WideComp.j[np * 2 + 0] = j;
+       WideComp.j[np * 2 + 1] = j;
        np++;
       }
       WideMB.j[q] = j;
@@ -4839,14 +5052,21 @@ static bool DrawLineWide(const uint16_t out_line, const uint16_t vdp2_line, cons
    }
 
    if(np)
-    WideMeshFlush(wt, np, q, mix, vdp2_line, back_rgb24, blursrc);
+    WideMeshFlush(lr, wt, np, q, mix, vdp2_line, back_rgb24, blursrc);
   }
 
   WidePix[0] += ww;
   WidePix[1] += k;
  }
 
- WideLines++;
+ /* For lines that use what's left from the line before; see
+  * LineNeedsLast(). */
+ memcpy(LB.nbg[2] + 8, WideBak.nbg[2], w * sizeof(uint64_t));
+
+ if(wrows)
+  WideLines++;
+ if(acts)
+  WideRotLines++;
  return true;
 }
 
@@ -4857,7 +5077,7 @@ static bool DrawLineWide(const uint16_t out_line, const uint16_t vdp2_line, cons
  * displayed part, lw pixels from DisplayRect.x, except original x positions
  * [skip0, skip1), which DrawLineWide() has drawn.
  */
-static void EnlargeLine(const uint16_t out_line, const int32_t lw, const int32_t skip0, const int32_t skip1)
+static void EnlargeLine(struct LineRenderer* const lr, const uint16_t out_line, const int32_t lw, const int32_t skip0, const int32_t skip1)
 {
  const unsigned os = OutScale;
  const int32_t dx0 = espec->DisplayRect.x;
@@ -4991,7 +5211,7 @@ static void MirrorLineScaled(const uint16_t out_line, const int32_t skip0, const
 //          + (a & b & 0x01010101)
 // Each byte position gets (a_byte + b_byte) >> 1 without cross-byte
 // bleed. Same formula used by ApplyHBlend below.
-static INLINE void ApplyMeshOverlay(uint32_t* target, const uint16_t* mesh_line, const uint8_t* winprio, unsigned w, unsigned hires_shift)
+static INLINE void ApplyMeshOverlay(struct LineRenderer* const lr, uint32_t* target, const uint16_t* mesh_line, const uint8_t* winprio, unsigned w, unsigned hires_shift)
 {
  // dc-mask per SpriteType -- mirrors the switch in T_DrawSpriteData
  // (SpriteType 0-3,5: 11 bits; 4,6: 10 bits; 7: 9 bits; 8,A: 6 bits
@@ -5087,7 +5307,7 @@ static INLINE void ApplyMeshOverlay(uint32_t* target, const uint16_t* mesh_line,
 /* Blend a row of w pixels in place; low-res rows come out 2w wide. The
  * row takes at most cw pixels (a lent window's width): stores past it
  * are dropped, the returned width is the full one. */
-static int32_t ApplyHBlend(uint32_t* const target, int32_t w, int32_t cw)
+static int32_t ApplyHBlend(struct LineRenderer* const lr, uint32_t* const target, int32_t w, int32_t cw)
 {
  #define BHALF(m, n) ((((uint64_t)(m) + (n)) - (((m) ^ (n)) & 0x01010101)) >> 1)
 
@@ -5180,47 +5400,247 @@ static int32_t ApplyHBlend(uint32_t* const target, int32_t w, int32_t cw)
  #undef BHALF
 }
 
-static INLINE void SaveLineState(VDP2LineState* st)
+static INLINE void SaveLineState(struct LineRenderer* const lr, VDP2LineState* st)
 {
  for(unsigned n = 0; n < 2; n++)
  {
-  st->VCLast[n] = VCLast[n];
-  st->YCoordAccum[n] = YCoordAccum[n];
-  st->CurXScrollIF[n] = CurXScrollIF[n];
-  st->CurYScrollIF[n] = CurYScrollIF[n];
-  st->CurLSA[n] = CurLSA[n];
-  st->CurXCoordInc[n] = CurXCoordInc[n];
-  st->NBG23_YCounter[n] = NBG23_YCounter[n];
+  st->s_VCLast[n] = VCLast[n];
+  st->s_YCoordAccum[n] = YCoordAccum[n];
+  st->s_CurXScrollIF[n] = CurXScrollIF[n];
+  st->s_CurYScrollIF[n] = CurYScrollIF[n];
+  st->s_CurLSA[n] = CurLSA[n];
+  st->s_CurXCoordInc[n] = CurXCoordInc[n];
+  st->s_NBG23_YCounter[n] = NBG23_YCounter[n];
   st->WindowCurLineWinAddr[n] = Window[n].CurLineWinAddr;
  }
- st->CurBackTabAddr = CurBackTabAddr;
- st->CurLCTabAddr = CurLCTabAddr;
- st->CurBackColor = CurBackColor;
- st->CurLCColor = CurLCColor;
- st->MosaicVCount = MosaicVCount;
+ st->s_CurBackTabAddr = CurBackTabAddr;
+ st->s_CurLCTabAddr = CurLCTabAddr;
+ st->s_CurBackColor = CurBackColor;
+ st->s_CurLCColor = CurLCColor;
+ st->s_MosaicVCount = MosaicVCount;
 }
 
-static INLINE void LoadLineState(const VDP2LineState* st)
+static INLINE void LoadLineState(struct LineRenderer* const lr, const VDP2LineState* st)
 {
  for(unsigned n = 0; n < 2; n++)
  {
-  VCLast[n] = st->VCLast[n];
-  YCoordAccum[n] = st->YCoordAccum[n];
-  CurXScrollIF[n] = st->CurXScrollIF[n];
-  CurYScrollIF[n] = st->CurYScrollIF[n];
-  CurLSA[n] = st->CurLSA[n];
-  CurXCoordInc[n] = st->CurXCoordInc[n];
-  NBG23_YCounter[n] = st->NBG23_YCounter[n];
+  VCLast[n] = st->s_VCLast[n];
+  YCoordAccum[n] = st->s_YCoordAccum[n];
+  CurXScrollIF[n] = st->s_CurXScrollIF[n];
+  CurYScrollIF[n] = st->s_CurYScrollIF[n];
+  CurLSA[n] = st->s_CurLSA[n];
+  CurXCoordInc[n] = st->s_CurXCoordInc[n];
+  NBG23_YCounter[n] = st->s_NBG23_YCounter[n];
   Window[n].CurLineWinAddr = st->WindowCurLineWinAddr[n];
  }
- CurBackTabAddr = st->CurBackTabAddr;
- CurLCTabAddr = st->CurLCTabAddr;
- CurBackColor = st->CurBackColor;
- CurLCColor = st->CurLCColor;
- MosaicVCount = st->MosaicVCount;
+ CurBackTabAddr = st->s_CurBackTabAddr;
+ CurLCTabAddr = st->s_CurLCTabAddr;
+ CurBackColor = st->s_CurBackColor;
+ CurLCColor = st->s_CurLCColor;
+ MosaicVCount = st->s_MosaicVCount;
 }
 
-static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line, const bool field)
+//
+// The parts of DrawLine() that later lines depend on.
+//
+static INLINE void LineBegin(struct LineRenderer* const lr, const uint16_t vdp2_line, const bool field)
+{
+ //
+ // FIXME: Timing
+ //
+ if(vdp2_line == 0)
+ {
+  CurBackTabAddr = (BKTA & 0x7FFFF) + ((BKTA & 0x80000000) && InterlaceMode == IM_DOUBLE && field);
+  CurLCTabAddr = (LCTA & 0x7FFFF) + ((LCTA & 0x80000000) && InterlaceMode == IM_DOUBLE && field);
+
+  for(unsigned n = 0; n < 2; n++)
+  {
+   YCoordAccum[n] = (InterlaceMode == IM_DOUBLE && field) ? YCoordInc[n] : 0;
+
+   CurLSA[n] = LineScrollAddr[n];
+
+   if(InterlaceMode == IM_DOUBLE && field)
+   {
+    const uint8_t sc = (SCRCTL >> (n << 3));
+    const uint8_t lss = ((sc >> 4) & 0x3);
+
+    if(!lss)
+     CurLSA[n] += ((bool)(sc & 0x2) + (bool)(sc & 0x4) + (bool)(sc & 0x8)) << 1;
+   }
+   //
+   //
+   NBG23_YCounter[n & 1] = YScrollI[2 + n];
+  }
+
+  for(unsigned d = 0; d < 2; d++)
+  {
+   Window[d].CurLineWinAddr = Window[d].LineWinAddr;
+
+   if(InterlaceMode == IM_DOUBLE && field)
+    Window[d].CurLineWinAddr += 2;
+  }
+
+  MosaicVCount = 0;
+ }
+
+ if(vdp2_line != 0xFFFF)
+ {
+  CurBackColor = VRAM[CurBackTabAddr & 0x3FFFF] & 0x7FFF;
+
+  if(BKTA & 0x80000000)
+   CurBackTabAddr += 1 << (InterlaceMode == IM_DOUBLE);
+  //
+  CurLCColor = VRAM[CurLCTabAddr & 0x3FFFF] & 0x07FF;
+  if(LCTA & 0x80000000)
+   CurLCTabAddr += 1 << (InterlaceMode == IM_DOUBLE);
+ }
+}
+
+static INLINE void LineScrollWindow(struct LineRenderer* const lr, const uint16_t vdp2_line, const bool field)
+{
+ //
+ // Line scroll
+ //
+ const unsigned ls_comp_line = vdp2_line << (InterlaceMode == IM_DOUBLE);
+
+ for(unsigned n = 0; n < 2; n++)
+ {
+  const uint8_t sc = (SCRCTL >> (n << 3));
+  const uint8_t lss = ((sc >> 4) & 0x3);
+
+  if((ls_comp_line & ((1 << lss) - 1)) == 0)
+  {
+   if(sc & 0x2)	// X
+   {
+    CurXScrollIF[n] = (VRAM[CurLSA[n] & 0x3FFFF] & 0x7FF) << 8;
+    CurLSA[n]++;
+    CurXScrollIF[n] |= VRAM[CurLSA[n] & 0x3FFFF] >> 8;
+    CurLSA[n]++;
+
+    CurXScrollIF[n] += (XScrollI[n] << 8) + XScrollF[n];
+   }
+
+   if(sc & 0x4) // Y
+   {
+    YCoordAccum[n] = 0;	// Don't (InterlaceMode == IM_DOUBLE && field)
+    //
+    CurYScrollIF[n] = (VRAM[CurLSA[n] & 0x3FFFF] & 0x7FF) << 8;
+    CurLSA[n]++;
+    CurYScrollIF[n] |= VRAM[CurLSA[n] & 0x3FFFF] >> 8;
+    CurLSA[n]++;
+
+    CurYScrollIF[n] += (YScrollI[n] << 8) + YScrollF[n];
+   }
+
+   if(sc & 0x8) // X zoom
+   {
+    CurXCoordInc[n] = (VRAM[CurLSA[n] & 0x3FFFF] & 0x7) << 8;
+    CurLSA[n]++;
+    CurXCoordInc[n] |= VRAM[CurLSA[n] & 0x3FFFF] >> 8;
+    CurLSA[n]++;
+   }
+
+   if(InterlaceMode == IM_DOUBLE && !lss)
+    CurLSA[n] += ((bool)(sc & 0x2) + (bool)(sc & 0x4) + (bool)(sc & 0x8)) << 1;
+  }
+
+  if(!(sc & 0x2))
+   CurXScrollIF[n] = (XScrollI[n] << 8) + XScrollF[n];
+
+  if(!(sc & 0x4))
+   CurYScrollIF[n] = (YScrollI[n] << 8) + YScrollF[n];
+
+  if(!(sc & 0x8))
+   CurXCoordInc[n] = XCoordInc[n];
+ }
+
+ //
+ // Line Window
+ //
+ for(unsigned d = 0; d < 2; d++)
+ {
+  if(Window[d].LineWinEn)
+  {
+   const uint16_t* vrt = &VRAM[Window[d].CurLineWinAddr & 0x3FFFE];
+
+   Window[d].XStart = vrt[0] & 0x3FF;
+   Window[d].XEnd = vrt[1] & 0x3FF;
+  }
+  //
+  //
+  //
+  int32_t xs = Window[d].XStart, xe = Window[d].XEnd;
+
+  // FIXME: Kludge, until we can figure out what's going on.
+  if(xs >= 0x380)
+   xs = 0;
+
+  // FIXME: Kludge, until we can figure out what's going on.
+  if(xe >= 0x380)
+  {
+   xs = 2;
+   xe = 0;
+  }
+
+  if(!(HRes & 0x2))
+  {
+   xs >>= 1;
+   xe >>= 1;
+  }
+  Window[d].CurXStart = xs;
+  Window[d].CurXEnd = xe;
+
+  Window[d].CurLineWinAddr += 2 << (InterlaceMode == IM_DOUBLE);
+ }
+}
+
+static INLINE void LineMosaicVCScroll(struct LineRenderer* const lr, const bool field, const unsigned w)
+{
+ for(unsigned n = 0; n < 4; n++)
+ {
+  if(!MosaicVCount || !(MZCTL & (1U << n)))
+  {
+   if(n < 2)
+   {
+    MosEff_YCoordAccum[n] = YCoordAccum[n];	// Don't + (InterlaceMode == IM_DOUBLE && field)
+   }
+   else
+   {
+    MosEff_NBG23_YCounter[n & 1] = NBG23_YCounter[n & 1] + (InterlaceMode == IM_DOUBLE && field);
+   }
+  }
+ }
+
+ if(SCRCTL & 0x0101)
+ {
+  FetchVCScroll(lr, w);	// Call after handling line scroll, and before DrawNBG() stuff
+  // FetchVCScroll writes LB.vcscr[0..1][tile], which aliases the
+  // first ~360 bytes of LB.nbg[2] via the union. Conservatively
+  // invalidate the lazy-zero clean flag for nbg[2] -- vcscr writes
+  // are gated internally on vcon[0]/vcon[1], but the call-site
+  // condition (SCRCTL & 0x0101) is what matters externally and
+  // the cost of a stray flag clear is one byte store. See
+  // companion comment at the SetupRotVars call above for the same
+  // union-aliasing situation hitting nbg[1].
+  LB_clean_nbg[2] = false;
+ }
+}
+
+static INLINE void LineEnd(struct LineRenderer* const lr)
+{
+ for(unsigned n = 0; n < 2; n++)
+ {
+  YCoordAccum[n] += YCoordInc[n] << (InterlaceMode == IM_DOUBLE);
+  NBG23_YCounter[n & 1] += 1 << (InterlaceMode == IM_DOUBLE);
+ }
+
+ if(MosaicVCount >= ((MZCTL >> 12) & 0xF))
+  MosaicVCount = 0;
+ else
+  MosaicVCount++;
+}
+
+static NO_INLINE void DrawLine(struct LineRenderer* const lr, const uint16_t out_line, const uint16_t vdp2_line, const bool field)
 {
  const int32_t tvdw = ((!CorrectAspect || Clock28M) ? 352 : 330) << ((HRes & 0x2) >> 1);
  const unsigned rbg_w = ((HRes & 0x1) ? 352 : 320);
@@ -5275,55 +5695,7 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
   espec->LineWidths[out_line] = ntdw;
  }
 
- //
- // FIXME: Timing
- //
- if(vdp2_line == 0)
- {
-  CurBackTabAddr = (BKTA & 0x7FFFF) + ((BKTA & 0x80000000) && InterlaceMode == IM_DOUBLE && field);
-  CurLCTabAddr = (LCTA & 0x7FFFF) + ((LCTA & 0x80000000) && InterlaceMode == IM_DOUBLE && field);
-
-  for(unsigned n = 0; n < 2; n++)
-  {
-   YCoordAccum[n] = (InterlaceMode == IM_DOUBLE && field) ? YCoordInc[n] : 0;
-
-   CurLSA[n] = LineScrollAddr[n];
-
-   if(InterlaceMode == IM_DOUBLE && field)
-   {
-    const uint8_t sc = (SCRCTL >> (n << 3));
-    const uint8_t lss = ((sc >> 4) & 0x3);
-
-    if(!lss)
-     CurLSA[n] += ((bool)(sc & 0x2) + (bool)(sc & 0x4) + (bool)(sc & 0x8)) << 1;
-   }
-   //
-   //
-   NBG23_YCounter[n & 1] = YScrollI[2 + n];
-  }
-
-  for(unsigned d = 0; d < 2; d++)
-  {
-   Window[d].CurLineWinAddr = Window[d].LineWinAddr;
-
-   if(InterlaceMode == IM_DOUBLE && field)
-    Window[d].CurLineWinAddr += 2;
-  }
-
-  MosaicVCount = 0;
- }
-
- if(vdp2_line != 0xFFFF)
- {
-  CurBackColor = VRAM[CurBackTabAddr & 0x3FFFF] & 0x7FFF;
-
-  if(BKTA & 0x80000000)
-   CurBackTabAddr += 1 << (InterlaceMode == IM_DOUBLE);
-  //
-  CurLCColor = VRAM[CurLCTabAddr & 0x3FFFF] & 0x07FF;
-  if(LCTA & 0x80000000)
-   CurLCTabAddr += 1 << (InterlaceMode == IM_DOUBLE);
- }
+ LineBegin(lr, vdp2_line, field);
 
  back_rgb24 = rgb15_to_rgb24(CurBackColor);
 
@@ -5342,106 +5714,11 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
  }
  else
  {
-  //
-  // Line scroll
-  //
-  const unsigned ls_comp_line = vdp2_line << (InterlaceMode == IM_DOUBLE);
+  LineScrollWindow(lr, vdp2_line, field);
 
-  for(unsigned n = 0; n < 2; n++)
-  {
-   const uint8_t sc = (SCRCTL >> (n << 3));
-   const uint8_t lss = ((sc >> 4) & 0x3);
-
-   if((ls_comp_line & ((1 << lss) - 1)) == 0)
-   {
-    if(sc & 0x2)	// X
-    {
-     CurXScrollIF[n] = (VRAM[CurLSA[n] & 0x3FFFF] & 0x7FF) << 8;
-     CurLSA[n]++;
-     CurXScrollIF[n] |= VRAM[CurLSA[n] & 0x3FFFF] >> 8;
-     CurLSA[n]++;
-
-     CurXScrollIF[n] += (XScrollI[n] << 8) + XScrollF[n];
-    }
-
-    if(sc & 0x4) // Y
-    {
-     YCoordAccum[n] = 0;	// Don't (InterlaceMode == IM_DOUBLE && field)
-     //
-     CurYScrollIF[n] = (VRAM[CurLSA[n] & 0x3FFFF] & 0x7FF) << 8;
-     CurLSA[n]++;
-     CurYScrollIF[n] |= VRAM[CurLSA[n] & 0x3FFFF] >> 8;
-     CurLSA[n]++;
-
-     CurYScrollIF[n] += (YScrollI[n] << 8) + YScrollF[n];
-    }
-
-    if(sc & 0x8) // X zoom
-    {
-     CurXCoordInc[n] = (VRAM[CurLSA[n] & 0x3FFFF] & 0x7) << 8;
-     CurLSA[n]++;
-     CurXCoordInc[n] |= VRAM[CurLSA[n] & 0x3FFFF] >> 8;
-     CurLSA[n]++;
-    }
-
-    if(InterlaceMode == IM_DOUBLE && !lss)
-     CurLSA[n] += ((bool)(sc & 0x2) + (bool)(sc & 0x4) + (bool)(sc & 0x8)) << 1;
-   }
-
-   if(!(sc & 0x2))
-    CurXScrollIF[n] = (XScrollI[n] << 8) + XScrollF[n];
-
-   if(!(sc & 0x4))
-    CurYScrollIF[n] = (YScrollI[n] << 8) + YScrollF[n];
-
-   if(!(sc & 0x8))
-    CurXCoordInc[n] = XCoordInc[n];
-  }
-
-  //
-  // Line Window
-  //
   {
    for(unsigned d = 0; d < 2; d++)
-   {
-    if(Window[d].LineWinEn)
-    {
-     const uint16_t* vrt = &VRAM[Window[d].CurLineWinAddr & 0x3FFFE];
-
-     Window[d].XStart = vrt[0] & 0x3FF;
-     Window[d].XEnd = vrt[1] & 0x3FF;
-    }
-    //
-    //
-    //
-    int32_t xs = Window[d].XStart, xe = Window[d].XEnd;
-
-    // FIXME: Kludge, until we can figure out what's going on.
-    if(xs >= 0x380)
-     xs = 0;
-
-    // FIXME: Kludge, until we can figure out what's going on.
-    if(xe >= 0x380)
-    {
-     xs = 2;
-     xe = 0;
-    }
-
-    if(!(HRes & 0x2))
-    {
-     xs >>= 1;
-     xe >>= 1;
-    }
-    Window[d].CurXStart = xs;
-    Window[d].CurXEnd = xe;
-
-    Window[d].CurLineWinAddr += 2 << (InterlaceMode == IM_DOUBLE);
-
     Window[d].YMet = LIB[vdp2_line].win_ymet[d];
-    //
-    //
-    //
-   }
 
    //
    //
@@ -5484,11 +5761,16 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
   //  to keep the disabled-layer composite clean.  The libretro fork
   //  has no user-layer-mask UI; the bit was always set, so the else
   //  was always dead.  Sprite draw runs unconditionally now.)
-  MakeSpriteCCLUT();
+  MakeSpriteCCLUT(lr);
   {
    const bool use_vdp1_alt = (ConsumerDeinterlaceMode == VDP2_DEINT_PROGRESSIVE) && espec->InterlaceOn && (InterlaceMode == IM_DOUBLE) && field && LIB[vdp2_line].vdp1_alt_valid;
-   DrawSpriteData[(HRes & 0x2) >> 0x1][(SDCTL >> 8) & 0x1][SPCTL_Low](use_vdp1_alt ? LIB[vdp2_line].vdp1_line_alt : LIB[vdp2_line].vdp1_line, use_vdp1_alt ? LIB[vdp2_line].vdp1_alt_hires8 : LIB[vdp2_line].vdp1_hires8, w);
+   DrawSpriteData[(HRes & 0x2) >> 0x1][(SDCTL >> 8) & 0x1][SPCTL_Low](lr, use_vdp1_alt ? LIB[vdp2_line].vdp1_line_alt : LIB[vdp2_line].vdp1_line, use_vdp1_alt ? LIB[vdp2_line].vdp1_alt_hires8 : LIB[vdp2_line].vdp1_hires8, w);
   }
+
+#ifdef HAVE_VDP1_HWR
+  if(WideRot)
+   WideRot->act_count = 0;
+#endif
 
   if(BGON & 0x30)
   {
@@ -5537,7 +5819,7 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
    // commit b9f8b4e doesn't apply to LB.lc.
    if(LineColorEn)
     MDFN_FastArraySet(LB.lc, CurLCColor & 0x7F, w);
-   SetupRotVars(LIB[vdp2_line].rv, rbg_w);
+   SetupRotVars(lr, LIB[vdp2_line].rv, rbg_w);
    // SetupRotVars writes LB.rotabsel / LB.rotv / LB.rotcoeff (and
    // the MDFN_FastArraySet of LB.rotabsel further down inside the
    // RBG1 branch likewise). All three of those scratch arrays
@@ -5581,6 +5863,12 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
     else
      pix_base_or |= (prio << PIX_PRIO_SHIFT);
 
+#ifdef HAVE_VDP1_HWR
+    /* Not with mosaic, whose large pixels are intended. */
+    if(MDFN_UNLIKELY(WideRot != NULL) && (prio | priomode) && !(MZCTL & 0x10) && !(HRes & 0x4))
+     WideRotSetup(lr, vdp2_line, rbg_w, false, DrawWideRBG[bmen][colornum][igntp][priomode % 3][ccmode], pix_base_or, prio | (priomode ? 1 : 0));
+#endif
+
     // ConstAB dispatch: when RPMD < 2, SetupRotVars filled
     // LB.rotabsel[] uniformly with RPMD (see line 1899) and that value
     // is < 2 so LB.rotv[const_ab] is always in-bounds. This covers the
@@ -5591,10 +5879,10 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
     // case which was already producing rotabsel >= 2 in the existing
     // path and tripping the same out-of-bounds on LB.rotv[2].
     if(RPMD < 2)
-     DrawRBG_ConstAB[bmen][colornum][igntp][priomode % 3][ccmode](0, RPMD, LB.rbg0, rbg_w, pix_base_or);
+     DrawRBG_ConstAB[bmen][colornum][igntp][priomode % 3][ccmode](lr, 0, RPMD, LB.rbg0, rbg_w, pix_base_or);
     else
-     DrawRBG[bmen][colornum][igntp][priomode % 3][ccmode](0, LB.rbg0, rbg_w, pix_base_or);
-    RBGPP(4, LB.rbg0, rbg_w);
+     DrawRBG[bmen][colornum][igntp][priomode % 3][ccmode](lr, 0, LB.rbg0, rbg_w, pix_base_or);
+    RBGPP(lr, 4, LB.rbg0, rbg_w);
     LB_clean_rbg0 = false;
    }
    else if(!LB_clean_rbg0)
@@ -5630,6 +5918,11 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
     else
      pix_base_or |= (prio << PIX_PRIO_SHIFT);
 
+#ifdef HAVE_VDP1_HWR
+    if(MDFN_UNLIKELY(WideRot != NULL) && (prio | priomode) && !(MZCTL & 0x01) && !(HRes & 0x4))
+     WideRotSetup(lr, vdp2_line, rbg_w, true, DrawWideRBG[false][colornum][igntp][priomode % 3][ccmode], pix_base_or, prio | (priomode ? 1 : 0));
+#endif
+
     MDFN_FastArraySet(LB.rotabsel, 1, rbg_w);
     // RBG1 always uses rotation parameter B (ab == 1) -- the
     // MDFN_FastArraySet above pins rotabsel uniformly to 1, so this is
@@ -5637,8 +5930,8 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
     // a future change to make RBGPP read rotabsel beyond w would
     // otherwise see stale content; T_DrawRBG_CAB only writes the [0,w)
     // range like its variable-ab sibling.
-    DrawRBG_ConstAB[false][colornum][igntp][priomode % 3][ccmode](1, 1, LB.nbg[0] + 8, rbg_w, pix_base_or);
-    RBGPP(0, LB.nbg[0] + 8, rbg_w);
+    DrawRBG_ConstAB[false][colornum][igntp][priomode % 3][ccmode](lr, 1, 1, LB.nbg[0] + 8, rbg_w, pix_base_or);
+    RBGPP(lr, 0, LB.nbg[0] + 8, rbg_w);
     LB_clean_nbg[0] = false;
    }
    else if((BGON & 0x20) && !LB_clean_nbg[0])
@@ -5662,34 +5955,7 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
   //
   //
   //
-  for(unsigned n = 0; n < 4; n++)
-  {
-   if(!MosaicVCount || !(MZCTL & (1U << n)))
-   {
-    if(n < 2)
-    {
-     MosEff_YCoordAccum[n] = YCoordAccum[n];	// Don't + (InterlaceMode == IM_DOUBLE && field)
-    }
-    else
-    {
-     MosEff_NBG23_YCounter[n & 1] = NBG23_YCounter[n & 1] + (InterlaceMode == IM_DOUBLE && field);
-    }
-   }
-  }
-
-  if(SCRCTL & 0x0101)
-  {
-   FetchVCScroll(w);	// Call after handling line scroll, and before DrawNBG() stuff
-   // FetchVCScroll writes LB.vcscr[0..1][tile], which aliases the
-   // first ~360 bytes of LB.nbg[2] via the union. Conservatively
-   // invalidate the lazy-zero clean flag for nbg[2] -- vcscr writes
-   // are gated internally on vcon[0]/vcon[1], but the call-site
-   // condition (SCRCTL & 0x0101) is what matters externally and
-   // the cost of a stray flag clear is one byte store. See
-   // companion comment at the SetupRotVars call above for the same
-   // union-aliasing situation hitting nbg[1].
-   LB_clean_nbg[2] = false;
-  }
+  LineMosaicVCScroll(lr, field, w);
 
   if((BGON & 0x30) != 0x30)
   {
@@ -5756,14 +6022,14 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
       pix_base_or |= (prio << PIX_PRIO_SHIFT);
 
      if(n == 1 && exbg)
-      DrawEXBG(LB.nbg[n] + 8, w, pix_base_or | (1U << PIX_ISRGB_SHIFT), vdp2_line, field);
+      DrawEXBG(lr, LB.nbg[n] + 8, w, pix_base_or | (1U << PIX_ISRGB_SHIFT), vdp2_line, field);
      else if(n < 2)
-      DrawNBG[bmen][colornum][igntp][priomode % 3][ccmode](n, LB.nbg[n] + 8, w, pix_base_or);
+      DrawNBG[bmen][colornum][igntp][priomode % 3][ccmode](lr, n, LB.nbg[n] + 8, w, pix_base_or);
      else
-      DrawNBG23[colornum][igntp][priomode % 3][ccmode](n, LB.nbg[n] + 8, w, pix_base_or);
+      DrawNBG23[colornum][igntp][priomode % 3][ccmode](lr, n, LB.nbg[n] + 8, w, pix_base_or);
 
-     ApplyHMosaic(n, LB.nbg[n] + 8, w);
-     ApplyWin(n, LB.nbg[n] + 8);
+     ApplyHMosaic(lr, n, LB.nbg[n] + 8, w);
+     ApplyWin(lr, n, LB.nbg[n] + 8);
      LB_clean_nbg[n] = false;
     }
     else if(!LB_clean_nbg[n])
@@ -5780,7 +6046,7 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
   //
   //
   // Apply window to sprite linebuffer after BG layers have windows applied.
-  ApplyWin(WINLAYER_SPRITE, LB.spr);
+  ApplyWin(lr, WINLAYER_SPRITE, LB.spr);
 
   /* Output pixels of the mixed span that fit the row. */
   const int32_t ow = (cw - tvxo) < (int32_t)w ? ((cw > tvxo) ? (cw - tvxo) : 0) : (int32_t)w;
@@ -5797,7 +6063,7 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
    unsigned special = MIXIT_SPECIAL_NONE;
    const bool CCRTMD = (bool)(CCCTL & 0x0200);
    const bool CCMD = (bool)(CCCTL & 0x0100);
-   static const uint64_t* blurremap[8] = { LB.spr, LB.rbg0, LB.nbg[0] + 8, /*Dummy:*/LB.spr,
+   const uint64_t* const blurremap[8] = { LB.spr, LB.rbg0, LB.nbg[0] + 8, /*Dummy:*/LB.spr,
 					 LB.nbg[1] + 8, LB.nbg[2] + 8, LB.nbg[3] + 8, /*Dummy:*/LB.spr
 				       };
    const uint64_t* blursrc = blurremap[(CCCTL >> 12) & 0x7];
@@ -5821,19 +6087,24 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
     if(CRAM_Mode)
      special = MIXIT_SPECIAL_HIRES_CRAM12;
    }
-   MixIt[rbgdualen][special][CCRTMD][CCMD](target + tvxo, vdp2_line, ow, back_rgb24, blursrc);
+   MixIt[rbgdualen][special][CCRTMD][CCMD](lr, target + tvxo, vdp2_line, ow, back_rgb24, blursrc);
 #ifdef HAVE_VDP1_HWR
-   /* Enlarged sprite rows from the VDP1 GPU renderer: mixed again, once for
-    * each output row.  Not for gradation (which also reads neighbouring
-    * pixels), the 31 kHz modes, 8bpp framebuffers, or the other field's
-    * VDP1 line of the progressive deinterlacer. */
-   if(MDFN_UNLIKELY(OutScale > 1) && !(HRes & 0x4) && special != MIXIT_SPECIAL_GRAD && ow == (int32_t)w &&
-      LIB[vdp2_line].vdp1_wide_seq && !LIB[vdp2_line].vdp1_hires8 &&
-      !((ConsumerDeinterlaceMode == VDP2_DEINT_PROGRESSIVE) && espec->InterlaceOn && (InterlaceMode == IM_DOUBLE) && field && LIB[vdp2_line].vdp1_alt_valid))
+   /* Enlarged sprite rows from the VDP1 GPU renderer, and enlarged rotation
+    * layers: mixed again, once for each output row.  Not for gradation
+    * (which also reads neighbouring pixels) and the 31 kHz modes; sprite
+    * rows not for 8bpp framebuffers, or the other field's VDP1 line of the
+    * progressive deinterlacer. */
+   if(MDFN_UNLIKELY(OutScale > 1) && !(HRes & 0x4) && special != MIXIT_SPECIAL_GRAD && ow == (int32_t)w)
    {
-    wide_x0 = (int32_t)(target - ScaleTmp) + tvxo;
-    wide_done = DrawLineWide(out_line, vdp2_line, w, (unsigned)wide_x0, target + tvxo, MixIt[rbgdualen][special][CCRTMD][CCMD], back_rgb24, blursrc,
-                             (ConsumerDeinterlaceMode == VDP2_DEINT_OFF) && espec->InterlaceOn);
+    const bool sprites = LIB[vdp2_line].vdp1_wide_seq && !LIB[vdp2_line].vdp1_hires8 &&
+      !((ConsumerDeinterlaceMode == VDP2_DEINT_PROGRESSIVE) && espec->InterlaceOn && (InterlaceMode == IM_DOUBLE) && field && LIB[vdp2_line].vdp1_alt_valid);
+
+    if(sprites || (WideRot && WideRot->act_count))
+    {
+     wide_x0 = (int32_t)(target - ScaleTmp) + tvxo;
+     wide_done = DrawLineWide(lr, out_line, vdp2_line, w, (unsigned)wide_x0, target + tvxo, MixIt[rbgdualen][special][CCRTMD][CCMD], back_rgb24, blursrc,
+                              (ConsumerDeinterlaceMode == VDP2_DEINT_OFF) && espec->InterlaceOn, sprites, rbgdualen);
+    }
    }
 #endif
    // RGB-to-output byte-swap now folded into MixIt's terminal store
@@ -5854,7 +6125,7 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
    if(VDP1_MeshImproved)
    {
     const bool use_vdp1_alt = (ConsumerDeinterlaceMode == VDP2_DEINT_PROGRESSIVE) && espec->InterlaceOn && (InterlaceMode == IM_DOUBLE) && field && LIB[vdp2_line].vdp1_alt_valid;
-    ApplyMeshOverlay(target + tvxo, use_vdp1_alt ? LIB[vdp2_line].vdp1_mesh_line_alt : LIB[vdp2_line].vdp1_mesh_line, LIB[vdp2_line].vdp1_winprio, ow, (HRes & 0x2) >> 1);
+    ApplyMeshOverlay(lr, target + tvxo, use_vdp1_alt ? LIB[vdp2_line].vdp1_mesh_line_alt : LIB[vdp2_line].vdp1_mesh_line, LIB[vdp2_line].vdp1_winprio, ow, (HRes & 0x2) >> 1);
    }
   }
   //
@@ -5862,16 +6133,7 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
   //
   // FIXME: Timing
   //
-  for(unsigned n = 0; n < 2; n++)
-  {
-   YCoordAccum[n] += YCoordInc[n] << (InterlaceMode == IM_DOUBLE);
-   NBG23_YCounter[n & 1] += 1 << (InterlaceMode == IM_DOUBLE);
-  }
-
-  if(MosaicVCount >= ((MZCTL >> 12) & 0xF))
-   MosaicVCount = 0;
-  else
-   MosaicVCount++;
+  LineEnd(lr);
  }
 
 #ifdef HAVE_VDP1_HWR
@@ -5879,7 +6141,7 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
   * horizontal blend at this size. */
  if(MDFN_UNLIKELY(OutScale > 1))
  {
-  EnlargeLine(out_line, espec->LineWidths[out_line], wide_done ? wide_x0 : 0, wide_done ? wide_x0 + (int32_t)w : 0);
+  EnlargeLine(lr, out_line, espec->LineWidths[out_line], wide_done ? wide_x0 : 0, wide_done ? wide_x0 + (int32_t)w : 0);
 
   if(MDFN_UNLIKELY(ConsumerDeinterlaceMode == VDP2_DEINT_OFF) && espec->InterlaceOn)
    /* DrawLineWide() drew the mirror line's span too in a double-density frame. */
@@ -5894,7 +6156,7 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
  //
  if(DoHBlend)
  {
-  espec->LineWidths[out_line] = ApplyHBlend(MDFN_Surface_Line(espec->surface, out_line, SpillRow) + espec->DisplayRect.x, espec->LineWidths[out_line], espec->surface->w - espec->DisplayRect.x);
+  espec->LineWidths[out_line] = ApplyHBlend(lr, MDFN_Surface_Line(espec->surface, out_line, SpillRow) + espec->DisplayRect.x, espec->LineWidths[out_line], espec->surface->w - espec->DisplayRect.x);
 
   // Kind of late, but meh. ;p
   assert((espec->DisplayRect.x + espec->LineWidths[out_line]) <= 704);
@@ -5946,25 +6208,85 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
 //
 //
 //
-static INLINE void DrawLineCommand(const uint16_t out_line, const uint16_t vdp2_line, const bool field)
+/* DRAW_LINE command's Arg16.  Taken from the frame when the line is queued,
+ * as a thread that skips the line can't look at the frame. */
+enum
 {
- if(MDFN_UNLIKELY(ConsumerDeinterlaceMode == VDP2_DEINT_PROGRESSIVE && espec && espec->InterlaceOn))
+ DRAWLINE_FIELD      = 0x1,
+ DRAWLINE_INTERLACED = 0x2,	/* The frame's InterlaceOn. */
+ DRAWLINE_FIRST      = 0x4	/* First line of a frame. */
+};
+
+#ifdef HAVE_VDP1_HWR
+/*
+ * For a line that another thread draws.  Must not look at anything that
+ * belongs to the frame (espec, LIB): when a thread that has fallen behind
+ * gets here, that may be the next one already.
+ */
+static NO_INLINE void SkipLine(struct LineRenderer* const lr, const uint16_t vdp2_line, const bool field)
+{
+ LineBegin(lr, vdp2_line, field);
+
+ if(vdp2_line != 0xFFFF)
  {
-  const unsigned f = (unsigned)field & 1U;
-
-  if(ProgressiveLineStateValid[f])
-   LoadLineState(&ProgressiveLineState[f]);
-
-  DrawLine(out_line, vdp2_line, field);
-
-  SaveLineState(&ProgressiveLineState[f]);
-  ProgressiveLineStateValid[f] = true;
+  LineScrollWindow(lr, vdp2_line, field);
+  LineMosaicVCScroll(lr, field, ((HRes & 0x1) ? 352 : 320) << ((HRes & 0x2) >> 1));
+  LineEnd(lr);
  }
- else
-  DrawLine(out_line, vdp2_line, field);
 }
 
-static sthread_t *RThread = NULL;
+/*
+ * In the high resolution modes, vertical cell scroll of NBG1 isn't fetched
+ * by FetchVCScroll(), and what's in the line buffer is used, left there by
+ * the line before.  The first thread draws all such lines.
+ */
+static INLINE bool LineNeedsLast(struct LineRenderer* const lr, const uint16_t vdp2_line)
+{
+ return vdp2_line != 0xFFFF && (HRes & 0x6) && (SCRCTL & 0x0100) && (BGON & 0x02);
+}
+#endif
+
+/* With 'draw' false, only what later lines depend on is done. */
+static INLINE void DrawLineCommand(struct LineRenderer* const lr, const uint16_t out_line, const uint16_t vdp2_line, const unsigned flags, const bool draw)
+{
+ const bool field = (flags & DRAWLINE_FIELD) != 0;
+ const bool progressive = (ConsumerDeinterlaceMode == VDP2_DEINT_PROGRESSIVE) && (flags & DRAWLINE_INTERLACED);
+
+ if(flags & DRAWLINE_FIRST)
+  ProgressiveLineStateValid[0] = ProgressiveLineStateValid[1] = false;
+
+ if(MDFN_UNLIKELY(progressive) && ProgressiveLineStateValid[field])
+  LoadLineState(lr, &ProgressiveLineState[field]);
+
+#ifdef HAVE_VDP1_HWR
+ if(!draw)
+  SkipLine(lr, vdp2_line, field);
+ else
+#endif
+  DrawLine(lr, out_line, vdp2_line, field);
+
+ if(MDFN_UNLIKELY(progressive))
+ {
+  SaveLineState(lr, &ProgressiveLineState[field]);
+  ProgressiveLineStateValid[field] = true;
+ }
+}
+
+/*
+ * Rendering threads.  There is one, and with enlarged output there can be
+ * more, which share out the lines of a frame.  Every thread goes through
+ * the whole command queue at its own pace, and so keeps its own copy of the
+ * VDP2's memory and registers (its LineRenderer) up to date; of the
+ * DRAW_LINE commands, each thread draws those it's first to get to, and for
+ * the others only does what later lines depend on (SkipLine()).
+ */
+#ifdef HAVE_VDP1_HWR
+#define LINE_THREADS_MAX 8
+#else
+#define LINE_THREADS_MAX 1
+#endif
+static unsigned LineThreads = 1;
+
 
 enum
 {
@@ -5996,8 +6318,8 @@ static struct WQ_Entry WQ[WQ_SIZE];
 
 // Payload ring for COMMAND_WRITE16_BURST (DSP-DMA streaming a contiguous run of
 // 16-bit writes into the VDP2 register/RAM window). Single-producer (emulator
-// thread, in DMAInstr) / single-consumer (RThreadEntry). It carries no atomic of
-// its own beyond BurstPopCount: the producer fills the payload slots *before* the
+// thread, in DMAInstr) / read by every RThreadEntry. It carries no atomic of
+// its own beyond each reader's BurstPopCount: the producer fills the payload slots *before* the
 // WWQ() that publishes the burst command, so that WWQ's release-store on
 // WQ_PushCount also publishes these writes, and the consumer's acquire-load makes
 // them visible before it dispatches the burst. Sized large enough that the
@@ -6006,41 +6328,54 @@ static struct WQ_Entry WQ[WQ_SIZE];
 #define BurstBufMask ((uint32_t)(BurstBufSize - 1))
 static uint16_t BurstBuf[BurstBufSize];
 // SPSC queue state. Each atomic is written by exactly one thread (release-store)
-// and read by the other (acquire-load); live queue depth is recovered by
+// and read by the others (acquire-load), but for DrawFinishCount, which every
+// rendering thread adds the lines it drew to; live queue depth is recovered by
 // subtraction, avoiding the cross-thread RMW that bounced the cache line.
 // Producer-side and consumer-side state live on separate cache lines so the
 // consumer's pop-side writes don't thrash the producer's reads of its own
-// counters. WQ_PopCached lets WWQ skip the per-call atomic load on the
-// queue-full check. DrawFinishCount (consumer-written) is read directly by
+// counters. With several rendering threads, each has its own cursor, and an
+// entry is free once the last of them is past it. WQ_PopCached lets WWQ skip the per-call atomic load on the
+// queue-full check. DrawFinishCount is read directly by
 // the producer because the wakeup heuristic needs an up-to-date queue depth;
 // DrawPushCount (producer-written) mirrors Prod.DrawPushLocal so the consumer
 // can tell when it has finished every DRAW_LINE the producer queued and wake
 // EndFrame's drain wait.
 __attribute__((aligned(64))) static vdp2_atomic_u32 WQ_PushCount;     // producer-written
-__attribute__((aligned(64))) static vdp2_atomic_u32 WQ_PopCount;      // consumer-written
-__attribute__((aligned(64))) static vdp2_atomic_u32 DrawFinishCount;  // consumer-written
+__attribute__((aligned(64))) static vdp2_atomic_u32 DrawFinishCount;  // written by all consumers
 __attribute__((aligned(64))) static vdp2_atomic_u32 DrawPushCount;    // producer-written
-__attribute__((aligned(64))) static vdp2_atomic_u32 BurstPopCount;    // consumer-written; cumulative uint16_t words drained from BurstBuf
 struct __attribute__((aligned(64))) ProducerState
 {
  size_t WritePos;
  uint32_t PushLocal;        // total WQ pushes
  uint32_t DrawPushLocal;    // total VDP2REND_DrawLine pushes
- uint32_t WQ_PopCached;     // last-seen WQ_PopCount; refreshed only when the queue
+ uint32_t WQ_PopCached;     // last-seen PopCount (the least of them); refreshed only when the queue
                           // appears full (huge queue, so basically never)
  uint32_t BurstWritePos;    // cumulative uint16_t words written to BurstBuf
- uint32_t BurstPopCached;   // last-seen BurstPopCount; refreshed only when BurstBuf appears full
+ uint32_t BurstPopCached;   // last-seen BurstPopCount (the least of them); refreshed only when BurstBuf appears full
  bool WakePending;          /* the consumer caught up; wake it at the next batch */
+ bool FrameStart;           /* no line of the frame queued yet */
 };
 struct __attribute__((aligned(64))) ConsumerState
 {
  size_t ReadPos;
  uint32_t PopLocal;         // total WQ pops
- uint32_t DrawFinishLocal;  // total DrawLine completions
+ uint32_t LineNumber;       // total DRAW_LINE commands gone past
  uint32_t BurstReadPos;     // cumulative uint16_t words drained from BurstBuf
+ struct LineRenderer* lr;
+ sthread_t* thread;
+ __attribute__((aligned(64))) vdp2_atomic_u32 PopCount; // PopLocal, for the producer
+ vdp2_atomic_u32 BurstPopCount;                         // BurstReadPos, for the producer
 };
 static struct ProducerState Prod;
-static struct ConsumerState Cons;
+static struct ConsumerState Cons[LINE_THREADS_MAX];
+#ifdef HAVE_VDP1_HWR
+/* Which lines have been taken by a thread: each entry is one more than the
+ * number of the last line taken of those that share it.  Every thread tries
+ * to take every line, so the one before in an entry has always been taken
+ * by the time a thread gets to the next. */
+#define LINE_TAKEN_SIZE 1024u
+static vdp2_atomic_u32 LineTaken[LINE_TAKEN_SIZE];
+#endif
 static bool DoBusyWait;
 
 /* Busy-waiting exists to shave wakeup latency off the frame-end drain,
@@ -6070,9 +6405,13 @@ static unsigned online_cpu_count(void)
  * all payload ordering. Register, recheck, then park closes the wake gap. */
 #ifdef WANT_THREADING
 static retro_eventcount_t WakeEvent, DrainEvent;
+#ifdef HAVE_VDP1_HWR
+static retro_eventcount_t HelperEvent;	/* WakeEvent of the threads past the first. */
 #endif
-static void ConsumeCommand(void);
+#endif
+static void ConsumeCommand(struct ConsumerState* const cs);
 
+/* Wakes the first thread. */
 static INLINE void WakeConsumer(void)
 {
 #ifdef WANT_THREADING
@@ -6080,16 +6419,77 @@ static INLINE void WakeConsumer(void)
 #endif
 }
 
+/* Wakes the other threads, if there are any. */
+static INLINE void WakeHelpers(void)
+{
+#if defined(WANT_THREADING) && defined(HAVE_VDP1_HWR)
+ if(LineThreads > 1)
+  retro_eventcount_notify(&HelperEvent);
+#endif
+}
+
+#ifdef WANT_THREADING
+/* The count of the thread that's furthest behind.  Counts wrap, so they are
+ * compared by how far they are from what's been pushed. */
+static INLINE uint32_t LeastPopCount(void)
+{
+ uint32_t ret = VDP2_ATOMIC_LOAD_ACQ(Cons[0].PopCount);
+ unsigned i;
+
+ for(i = 1; i < LineThreads; i++)
+ {
+  const uint32_t c = VDP2_ATOMIC_LOAD_ACQ(Cons[i].PopCount);
+
+  if(Prod.PushLocal - c > Prod.PushLocal - ret)
+   ret = c;
+ }
+
+ return ret;
+}
+
+static INLINE uint32_t LeastBurstPopCount(void)
+{
+ uint32_t ret = VDP2_ATOMIC_LOAD_ACQ(Cons[0].BurstPopCount);
+ unsigned i;
+
+ for(i = 1; i < LineThreads; i++)
+ {
+  const uint32_t c = VDP2_ATOMIC_LOAD_ACQ(Cons[i].BurstPopCount);
+
+  if(Prod.BurstWritePos - c > Prod.BurstWritePos - ret)
+   ret = c;
+ }
+
+ return ret;
+}
+
+/* Waits for every thread to have done everything in the queue. */
+static void DrainQueue(void)
+{
+ while(MDFN_UNLIKELY(LeastPopCount() != Prod.PushLocal))
+ {
+  int key = retro_eventcount_prepare_wait(&DrainEvent);
+  WakeConsumer();
+  WakeHelpers();
+  if(LeastPopCount() != Prod.PushLocal)
+   retro_eventcount_commit_wait(&DrainEvent, key);
+  else
+   retro_eventcount_cancel_wait(&DrainEvent);
+ }
+}
+#endif
+
 static INLINE void WWQ(uint16_t command, uint32_t arg32, uint16_t arg16)
 {
 #ifdef WANT_THREADING
  while(MDFN_UNLIKELY(Prod.PushLocal - Prod.WQ_PopCached == WQ_SIZE))
  {
   int key = retro_eventcount_prepare_wait(&DrainEvent);
-  Prod.WQ_PopCached = VDP2_ATOMIC_LOAD_ACQ(WQ_PopCount);
+  Prod.WQ_PopCached = LeastPopCount();
   if(Prod.PushLocal - Prod.WQ_PopCached == WQ_SIZE)
   {
    WakeConsumer();
+   WakeHelpers();
    retro_eventcount_commit_wait(&DrainEvent, key);
   }
   else
@@ -6109,22 +6509,23 @@ static INLINE void WWQ(uint16_t command, uint32_t arg32, uint16_t arg16)
   * VDP2REND_DrawLine), and every producer wait wakes the consumer
   * first. A wake per command cost a kernel call per VDP2 write. */
 #ifndef WANT_THREADING
- ConsumeCommand();
+ ConsumeCommand(&Cons[0]);
 #endif
 }
 
-static void ConsumeCommand(void)
+static void ConsumeCommand(struct ConsumerState* const cs)
 {
-  struct WQ_Entry* wqe = &WQ[Cons.ReadPos];
+  struct LineRenderer* const lr = cs->lr;
+  const struct WQ_Entry* wqe = &WQ[cs->ReadPos];
 
   switch(wqe->Command)
   {
    case COMMAND_WRITE8:
-	MemW_u8(wqe->Arg32, wqe->Arg16);
+	MemW_u8(lr, wqe->Arg32, wqe->Arg16);
 	break;
 
    case COMMAND_WRITE16:
-	MemW_u16(wqe->Arg32, wqe->Arg16);
+	MemW_u16(lr, wqe->Arg32, wqe->Arg16);
 	break;
 
    case COMMAND_WRITE16_BURST:
@@ -6135,27 +6536,48 @@ static void ConsumeCommand(void)
 
 	 for(uint32_t i = 0; i < n16; i++)
 	 {
-	  MemW_u16(a, BurstBuf[(Cons.BurstReadPos + i) & BurstBufMask]);
+	  MemW_u16(lr, a, BurstBuf[(cs->BurstReadPos + i) & BurstBufMask]);
 	  a += stride;
 	 }
-	 Cons.BurstReadPos += n16;
-	 VDP2_ATOMIC_STORE_REL(BurstPopCount, Cons.BurstReadPos);
+	 cs->BurstReadPos += n16;
+	 VDP2_ATOMIC_STORE_REL(cs->BurstPopCount, cs->BurstReadPos);
 	}
 	break;
 
    case COMMAND_DRAW_LINE:
-	//for(unsigned i = 0; i < 2; i++)
-	DrawLineCommand((uint16_t)wqe->Arg32, wqe->Arg32 >> 16, wqe->Arg16);
-	//
-	VDP2_ATOMIC_STORE_REL(DrawFinishCount, ++Cons.DrawFinishLocal);
-#ifdef WANT_THREADING
-	if (Cons.DrawFinishLocal == VDP2_ATOMIC_LOAD_ACQ(DrawPushCount))
-	   retro_eventcount_notify(&DrainEvent);
+	{
+	 bool draw = true;
+
+#if defined(HAVE_VDP1_HWR) && defined(WANT_THREADING)
+	 if(LineThreads > 1)
+	 {
+	  const uint32_t number = cs->LineNumber++;
+	  vdp2_atomic_u32* const taken = &LineTaken[number % LINE_TAKEN_SIZE];
+	  const uint32_t before = number + 1 - LINE_TAKEN_SIZE;
+
+	  draw = VDP2_ATOMIC_LOAD_ACQ(*taken) == before && retro_atomic_cas_int(taken, (int)before, (int)(number + 1));
+
+	  if(MDFN_UNLIKELY(LineNeedsLast(lr, wqe->Arg32 >> 16)))
+	   draw = (cs == &Cons[0]);
+	 }
 #endif
+	 DrawLineCommand(lr, (uint16_t)wqe->Arg32, wqe->Arg32 >> 16, wqe->Arg16, draw);
+	 //
+	 if(draw)
+	 {
+	  const uint32_t finished = VDP2_ATOMIC_ADD(DrawFinishCount, 1) + 1;
+#ifdef WANT_THREADING
+	  if (finished == VDP2_ATOMIC_LOAD_ACQ(DrawPushCount))
+	   retro_eventcount_notify(&DrainEvent);
+#else
+	  (void)finished;
+#endif
+	 }
+	}
 	break;
 
    case COMMAND_RESET:
-	Reset(wqe->Arg32);
+	Reset(lr, wqe->Arg32);
 	break;
 
    case COMMAND_SET_DEINT_MODE:
@@ -6163,7 +6585,8 @@ static void ConsumeCommand(void)
 	break;
 
    case COMMAND_SET_BUSYWAIT:
-	DoBusyWait = wqe->Arg32;
+	if(cs == &Cons[0])
+	 DoBusyWait = wqe->Arg32;
 	break;
 
    case COMMAND_EXIT:
@@ -6172,13 +6595,13 @@ static void ConsumeCommand(void)
   //
   //
   //
-  Cons.ReadPos = (Cons.ReadPos + 1) % WQ_SIZE;
-  VDP2_ATOMIC_STORE_REL(WQ_PopCount, ++Cons.PopLocal);
+  cs->ReadPos = (cs->ReadPos + 1) % WQ_SIZE;
+  VDP2_ATOMIC_STORE_REL(cs->PopCount, ++cs->PopLocal);
   /* Full drains and back-pressure waits are answered once the queue is
    * empty; the frame-end drain by DRAW_LINE above. Notifying per
    * command woke a waiting producer for every command it consumed. */
 #ifdef WANT_THREADING
-  if (Cons.PopLocal == VDP2_ATOMIC_LOAD_ACQ(WQ_PushCount))
+  if (cs->PopLocal == VDP2_ATOMIC_LOAD_ACQ(WQ_PushCount))
    retro_eventcount_notify(&DrainEvent);
 #endif
 }
@@ -6186,20 +6609,27 @@ static void ConsumeCommand(void)
 #ifdef WANT_THREADING
 static void/*int*/ RThreadEntry(void* data)
 {
+ struct ConsumerState* const cs = (struct ConsumerState*)data;
+#ifdef HAVE_VDP1_HWR
+ retro_eventcount_t* const wake = (cs == &Cons[0]) ? &WakeEvent : &HelperEvent;
+#else
+ retro_eventcount_t* const wake = &WakeEvent;
+#endif
+ const bool first = (cs == &Cons[0]);
  bool Running = true;
 
  while(MDFN_LIKELY(Running))
  {
   unsigned spins = 0;
-  while(MDFN_UNLIKELY(VDP2_ATOMIC_LOAD_ACQ(WQ_PushCount) == Cons.PopLocal))
+  while(MDFN_UNLIKELY(VDP2_ATOMIC_LOAD_ACQ(WQ_PushCount) == cs->PopLocal))
   {
-   if(!DoBusyWait || ++spins >= 128)
+   if(!first || !DoBusyWait || ++spins >= 128)
    {
-    int key = retro_eventcount_prepare_wait(&WakeEvent);
-    if(VDP2_ATOMIC_LOAD_ACQ(WQ_PushCount) == Cons.PopLocal)
-     retro_eventcount_commit_wait(&WakeEvent, key);
+    int key = retro_eventcount_prepare_wait(wake);
+    if(VDP2_ATOMIC_LOAD_ACQ(WQ_PushCount) == cs->PopLocal)
+     retro_eventcount_commit_wait(wake, key);
     else
-     retro_eventcount_cancel_wait(&WakeEvent);
+     retro_eventcount_cancel_wait(wake);
    }
    else
    {
@@ -6230,8 +6660,8 @@ static void/*int*/ RThreadEntry(void* data)
   //
   //
   //
-  Running = WQ[Cons.ReadPos].Command != COMMAND_EXIT;
-  ConsumeCommand();
+  Running = WQ[cs->ReadPos].Command != COMMAND_EXIT;
+  ConsumeCommand(cs);
  }
 }
 #endif
@@ -6246,20 +6676,26 @@ bool VDP2REND_Init(const bool IsPAL, const uint64_t affinity)
  /* C++ aggregate-init `X = {};` zeroed Prod/Cons in the .cpp form;
   * use memset for C compatibility.  Both compile to the same code. */
  memset(&Prod, 0, sizeof(Prod));
- memset(&Cons, 0, sizeof(Cons));
+ memset(Cons, 0, sizeof(Cons));
+ Cons[0].lr = &Renderer0;
+ LineThreads = 1;
+ {
+  struct LineRenderer* const lr = &Renderer0;
+
+  if(!VDP2REND_SlotGen)
+   VDP2REND_SlotGen = 1;	/* Not that of the empty VDP2REND_SlotTab. */
+ }
  VDP2_ATOMIC_STORE_REL(WQ_PushCount, 0);
- VDP2_ATOMIC_STORE_REL(WQ_PopCount, 0);
  VDP2_ATOMIC_STORE_REL(DrawFinishCount, 0);
  VDP2_ATOMIC_STORE_REL(DrawPushCount, 0);
- VDP2_ATOMIC_STORE_REL(BurstPopCount, 0);
  BusyWaitAllowed = online_cpu_count() >= 2u;
 
  DoBusyWait = false;
 #ifdef WANT_THREADING
  if (!retro_eventcount_init(&WakeEvent) || !retro_eventcount_init(&DrainEvent))
   return false;
- RThread = sthread_create(RThreadEntry, NULL);
- if (!RThread)
+ Cons[0].thread = sthread_create(RThreadEntry, &Cons[0]);
+ if (!Cons[0].thread)
  {
   retro_eventcount_free(&WakeEvent);
   retro_eventcount_free(&DrainEvent);
@@ -6268,6 +6704,102 @@ bool VDP2REND_Init(const bool IsPAL, const uint64_t affinity)
 #endif
  return true;
 }
+
+#ifdef HAVE_VDP1_HWR
+/* For "beetle_saturn_vdp2_rotation_hires".  Goes on without if there's no
+ * memory for it. */
+static void AllocWideRot(struct LineRenderer* const lr)
+{
+ WideRot = (struct WideRotState*)memalign_alloc(64, sizeof(struct WideRotState));
+ if(WideRot)
+  memset(WideRot, 0, sizeof(struct WideRotState));
+}
+
+/* Everything but what's only used while a line is drawn. */
+static void CopyState(struct LineRenderer* const to, const struct LineRenderer* const from)
+{
+ memcpy(to, from, offsetof(struct LineRenderer, scratch_start));
+}
+
+/*
+ * Brings up the rendering threads past the first, for enlarged output:
+ * 'threads' in all, 0 for one per two logical CPUs, up to 4.  Goes on with
+ * fewer if they can't be had.  rot: with enlarged rotation layers.
+ */
+static void StartHelpers(unsigned threads, const bool rot)
+{
+#ifdef WANT_THREADING
+ unsigned i;
+
+ if(LineThreads > 1 || !Cons[0].thread || OutScale <= 1)
+  return;
+
+ if(!threads)
+ {
+  threads = cpu_features_get_core_amount() / 2;
+  if(threads > 4)
+   threads = 4;
+ }
+ if(threads > LINE_THREADS_MAX)
+  threads = LINE_THREADS_MAX;
+ if(threads <= 1)
+  return;
+
+ if(!retro_eventcount_init(&HelperEvent))
+  return;
+
+ /* The first thread is parked, or about to be, until the next command. */
+ DrainQueue();
+
+ for(i = 0; i < LINE_TAKEN_SIZE; i++)
+  VDP2_ATOMIC_STORE_REL(LineTaken[i], i + 1 - LINE_TAKEN_SIZE);
+ Cons[0].LineNumber = 0;
+
+ for(i = 1; i < threads; i++)
+ {
+  struct ConsumerState* const cs = &Cons[i];
+  struct LineRenderer* const lr = (struct LineRenderer*)memalign_alloc(64, sizeof(struct LineRenderer));
+
+  if(!lr)
+   break;
+
+  memset(lr, 0, sizeof(*lr));
+  CopyState(lr, &Renderer0);
+  if(rot)
+  {
+   AllocWideRot(lr);
+   if(!WideRot)	/* All threads have to draw the same. */
+   {
+    memalign_free(lr);
+    break;
+   }
+  }
+  cs->lr = lr;
+  cs->ReadPos = Prod.WritePos;
+  cs->PopLocal = Prod.PushLocal;
+  cs->LineNumber = 0;
+  cs->BurstReadPos = Prod.BurstWritePos;
+  VDP2_ATOMIC_STORE_REL(cs->PopCount, cs->PopLocal);
+  VDP2_ATOMIC_STORE_REL(cs->BurstPopCount, cs->BurstReadPos);
+  cs->thread = sthread_create(RThreadEntry, cs);
+  if(!cs->thread)
+  {
+   if(WideRot)
+    memalign_free(WideRot);
+   memalign_free(lr);
+   cs->lr = NULL;
+   break;
+  }
+ }
+
+ /* Published to the threads by the next command. */
+ LineThreads = i;
+ if(LineThreads == 1)
+  retro_eventcount_free(&HelperEvent);
+ log_cb(RETRO_LOG_INFO, "[VDP2] %u rendering threads\n", LineThreads);
+#endif
+}
+#endif
 
 // Needed for ss.correct_aspect == 0
 void VDP2REND_GetGunXTranslation(const bool clock28m, int32_t* sn, int32_t* on, int32_t* d)
@@ -6291,7 +6823,7 @@ void VDP2REND_GetGunXTranslation(const bool clock28m, int32_t* sn, int32_t* on, 
  }
 }
 
-void VDP2REND_SetGetVideoParams(struct MDFNGI* gi, const bool caspect, const int sls, const int sle, const bool show_h_overscan, const bool dohblend)
+void VDP2REND_SetGetVideoParams(struct MDFNGI* gi, const bool caspect, const int sls, const int sle, const bool show_h_overscan, const bool dohblend, const bool rotation_hires, const unsigned threads)
 {
  /* Fixed for the game once the VDP1 GPU renderer has been brought up; the
   * render thread first reads it after the DRAW_LINE command that follows,
@@ -6301,8 +6833,13 @@ void VDP2REND_SetGetVideoParams(struct MDFNGI* gi, const bool caspect, const int
   OutScale = OUT_SCALE_MAX;
 #ifdef HAVE_VDP1_HWR
  WideBrute = (getenv("MDFN_SS_VDP2_WIDE_BRUTE") != NULL);
- WideLines = 0;
- WidePix[0] = WidePix[1] = 0;
+ {
+  struct LineRenderer* const lr = &Renderer0;
+
+  WideLines = 0;
+  WideRotLines = 0;
+  WidePix[0] = WidePix[1] = 0;
+ }
 #endif
  CorrectAspect = caspect;
  ShowHOverscan = show_h_overscan;
@@ -6336,26 +6873,81 @@ void VDP2REND_SetGetVideoParams(struct MDFNGI* gi, const bool caspect, const int
   gi->mouse_scale_x = (ShowHOverscan? 21472 : 20821);
   gi->mouse_offs_x2 = (ShowHOverscan? 0 : 651); /* 2 * mouse_offs_x */
  }
+
+#ifdef HAVE_VDP1_HWR
+ {
+  struct LineRenderer* const lr = &Renderer0;
+
+  if(rotation_hires && OutScale > 1 && !WideRot)
+   AllocWideRot(lr);
+
+  StartHelpers(threads, WideRot != NULL);
+ }
+#endif
 }
 
 void VDP2REND_Kill(void)
 {
 #ifdef WANT_THREADING
- if(RThread)
+ if(Cons[0].thread)
  {
+  unsigned i;
+
   WWQ(COMMAND_EXIT, 0, 0);
   WakeConsumer();
-  sthread_join(RThread);
-  RThread = NULL;
+  WakeHelpers();
+  for(i = 0; i < LineThreads; i++)
+  {
+   sthread_join(Cons[i].thread);
+   Cons[i].thread = NULL;
+  }
   retro_eventcount_free(&WakeEvent);
   retro_eventcount_free(&DrainEvent);
+#ifdef HAVE_VDP1_HWR
+  if(LineThreads > 1)
+   retro_eventcount_free(&HelperEvent);
+#endif
  }
 #endif
 #ifdef HAVE_VDP1_HWR
- /* The render thread is gone; its counters are safe to read. */
+ /* The render threads are gone; their counters are safe to read. */
  if(OutScale > 1)
+ {
+  uint64_t lines = 0, rot_lines = 0, pix = 0, mixed = 0;
+  unsigned i;
+
+  for(i = 0; i < LineThreads; i++)
+  {
+   const struct LineRenderer* const lr = Cons[i].lr;
+
+   lines += WideLines;
+   rot_lines += WideRotLines;
+   pix += WidePix[0];
+   mixed += WidePix[1];
+  }
+
   log_cb(RETRO_LOG_INFO, "[VDP2] output scale %u: %llu lines with enlarged sprite rows, %.1f%% of their output pixels mixed again (the rest copied from the 1x line)%s\n",
-	OutScale, (unsigned long long)WideLines, WidePix[0] ? 100.0 * (double)WidePix[1] / (double)WidePix[0] : 0.0, WideBrute ? "; MDFN_SS_VDP2_WIDE_BRUTE set: every pixel mixed" : "");
+	OutScale, (unsigned long long)lines, pix ? 100.0 * (double)mixed / (double)pix : 0.0, WideBrute ? "; MDFN_SS_VDP2_WIDE_BRUTE set: every pixel mixed" : "");
+
+  if(rot_lines)
+   log_cb(RETRO_LOG_INFO, "[VDP2] %llu lines with enlarged rotation layers\n", (unsigned long long)rot_lines);
+
+  for(i = 0; i < LineThreads; i++)
+  {
+   struct LineRenderer* const lr = Cons[i].lr;
+
+   if(WideRot)
+    memalign_free(WideRot);
+   WideRot = NULL;
+
+   if(i)
+   {
+    memalign_free(lr);
+    Cons[i].lr = NULL;
+   }
+  }
+ }
+ LineThreads = 1;
  OutScale = 1;
 #endif
 }
@@ -6365,8 +6957,7 @@ void VDP2REND_StartFrame(struct EmulateSpecStruct* espec_arg, const bool clock28
  LatchEXBG();
  NextOutLine = 0;
  Clock28M = clock28m;
- ProgressiveLineStateValid[0] = false;
- ProgressiveLineStateValid[1] = false;
+ Prod.FrameStart = true;
 
  espec = espec_arg;
 
@@ -6392,6 +6983,7 @@ void VDP2REND_EndFrame(void)
  {
   int key = retro_eventcount_prepare_wait(&DrainEvent);
   WakeConsumer();
+  WakeHelpers();
   if (VDP2_ATOMIC_LOAD_ACQ(DrawFinishCount) != Prod.DrawPushLocal)
    retro_eventcount_commit_wait(&DrainEvent, key);
   else
@@ -6400,6 +6992,7 @@ void VDP2REND_EndFrame(void)
 #endif
 
  WWQ(COMMAND_SET_BUSYWAIT, false, 0);
+ WakeHelpers();	/* So that none gets far behind, whoever drew the frame. */
 
  if(NextOutLine < VisibleLines)
  {
@@ -6490,6 +7083,9 @@ void VDP2REND_DrawLine(const int vdp2_line, const uint32_t crt_line, const bool 
  {
   const bool progressive = (ProducerDeinterlaceMode == VDP2_DEINT_PROGRESSIVE && espec->InterlaceOn);
   const unsigned queued_lines = progressive ? 2U : 1U;
+  const uint16_t flags = (espec->InterlaceOn ? DRAWLINE_INTERLACED : 0) | (Prod.FrameStart ? DRAWLINE_FIRST : 0);
+
+  Prod.FrameStart = false;
 
   Prod.DrawPushLocal += queued_lines;
   VDP2_ATOMIC_STORE_REL(DrawPushCount, Prod.DrawPushLocal);
@@ -6498,8 +7094,8 @@ void VDP2REND_DrawLine(const int vdp2_line, const uint32_t crt_line, const bool 
   {
    const uint16_t base_out_line = crt_line << 1;
 
-   WWQ(COMMAND_DRAW_LINE, ((uint16_t)vdp2_line << 16) | (base_out_line | 0), false);
-   WWQ(COMMAND_DRAW_LINE, ((uint16_t)vdp2_line << 16) | (base_out_line | 1), true);
+   WWQ(COMMAND_DRAW_LINE, ((uint16_t)vdp2_line << 16) | (base_out_line | 0), flags);
+   WWQ(COMMAND_DRAW_LINE, ((uint16_t)vdp2_line << 16) | (base_out_line | 1), (flags & ~DRAWLINE_FIRST) | DRAWLINE_FIELD);
   }
   else
   {
@@ -6508,12 +7104,14 @@ void VDP2REND_DrawLine(const int vdp2_line, const uint32_t crt_line, const bool 
    if(espec->InterlaceOn)
     out_line = (out_line << 1) | espec->InterlaceField;
 
-   WWQ(COMMAND_DRAW_LINE, ((uint16_t)vdp2_line << 16) | out_line, field);
+   WWQ(COMMAND_DRAW_LINE, ((uint16_t)vdp2_line << 16) | out_line, flags | (field ? DRAWLINE_FIELD : 0));
   }
   /* The consumer is woken in batches of 64 queued lines until the
    * last 48, then for every line where it busy-waits: a notify is a
    * kernel call only once its bounded spin has parked it. On a single
-   * hardware thread it never spins and catches up at the frame end. */
+   * hardware thread it never spins and catches up at the frame end.
+   * Several threads, which have more to do for each line, are all woken
+   * once 8 lines are queued. */
   if(crt_line == bwthresh)
   {
    if(BusyWaitAllowed)
@@ -6529,11 +7127,12 @@ void VDP2REND_DrawLine(const int vdp2_line, const uint32_t crt_line, const bool 
   {
    const uint32_t queued = Prod.DrawPushLocal - VDP2_ATOMIC_LOAD_ACQ(DrawFinishCount);
 
-   if(queued <= queued_lines)
+   if(queued <= queued_lines * LineThreads)
     Prod.WakePending = true;
-   else if(queued >= 64 && Prod.WakePending)
+   else if(queued >= (LineThreads > 1 ? 8U : 64U) && Prod.WakePending)
    {
     WakeConsumer();
+    WakeHelpers();
     Prod.WakePending = false;
    }
   }
@@ -6558,8 +7157,12 @@ void VDP2REND_SetDeinterlaceMode(unsigned mode)
   * alive, so option changes are observed between draw commands.  Before
   * Init creates the thread, write directly; an early queued command would
   * be lost when Init resets the ring counters. */
- if(RThread == NULL)
+ if(Cons[0].thread == NULL)
+ {
+  struct LineRenderer* const lr = &Renderer0;
+
   ConsumerDeinterlaceMode = mode;
+ }
  else
   WWQ(COMMAND_SET_DEINT_MODE, mode, 0);
 }
@@ -6589,10 +7192,11 @@ void VDP2REND_WriteBurst16_DB(uint32_t base, uint32_t n16, uint32_t add_mode, co
  while(MDFN_UNLIKELY((Prod.BurstWritePos - Prod.BurstPopCached) > (BurstBufSize - n16)))
  {
   int key = retro_eventcount_prepare_wait(&DrainEvent);
-  Prod.BurstPopCached = VDP2_ATOMIC_LOAD_ACQ(BurstPopCount);
+  Prod.BurstPopCached = LeastBurstPopCount();
   if((Prod.BurstWritePos - Prod.BurstPopCached) > (BurstBufSize - n16))
   {
    WakeConsumer();
+   WakeHelpers();
    retro_eventcount_commit_wait(&DrainEvent, key);
   }
   else
@@ -6621,16 +7225,9 @@ void VDP2REND_WriteBurst16_DB(uint32_t base, uint32_t n16, uint32_t add_mode, co
 
 void VDP2REND_StateAction(StateMem* sm, const unsigned load, const bool data_only, uint16_t* rr, uint16_t* cr, uint16_t* vr)
 {
+ struct LineRenderer* const lr = &Renderer0;
 #ifdef WANT_THREADING
- while(MDFN_UNLIKELY(VDP2_ATOMIC_LOAD_ACQ(WQ_PopCount) != Prod.PushLocal))
- {
-  int key = retro_eventcount_prepare_wait(&DrainEvent);
-  WakeConsumer();
-  if(VDP2_ATOMIC_LOAD_ACQ(WQ_PopCount) != Prod.PushLocal)
-   retro_eventcount_commit_wait(&DrainEvent, key);
-  else
-   retro_eventcount_cancel_wait(&DrainEvent);
- }
+ DrainQueue();
 #endif
  //
  //
@@ -6639,7 +7236,7 @@ void VDP2REND_StateAction(StateMem* sm, const unsigned load, const bool data_onl
  {
   SFVAR(Clock28M),	// DUBIOUS
 
-  SFVAR(MosaicVCount),
+  SFVARN(MosaicVCount, "MosaicVCount"),
 
   SFPTR32N(&(VCLast)[0], (sizeof(VCLast) / sizeof(uint32_t)), "VCLast"),
 
@@ -6654,18 +7251,18 @@ void VDP2REND_StateAction(StateMem* sm, const unsigned load, const bool data_onl
   SFPTR16N(&(NBG23_YCounter)[0], (sizeof(NBG23_YCounter) / sizeof(uint16_t)), "NBG23_YCounter"),
   SFPTR16N(&(MosEff_NBG23_YCounter)[0], (sizeof(MosEff_NBG23_YCounter) / sizeof(uint16_t)), "MosEff_NBG23_YCounter"),
 
-  SFVAR(CurBackTabAddr),
-  SFVAR(CurBackColor),
+  SFVARN(CurBackTabAddr, "CurBackTabAddr"),
+  SFVARN(CurBackColor, "CurBackColor"),
 
-  SFVAR(CurLCTabAddr),
-  SFVAR(CurLCColor),
+  SFVARN(CurLCTabAddr, "CurLCTabAddr"),
+  SFVARN(CurLCColor, "CurLCColor"),
 
   // XStart and XEnd can be modified by line window processing.
-  SFVAR(Window->XStart, 2, sizeof(*Window), Window),
-  SFVAR(Window->XEnd, 2, sizeof(*Window), Window),
-  SFVAR(Window->CurXStart, 2, sizeof(*Window), Window),
-  SFVAR(Window->CurXEnd, 2, sizeof(*Window), Window),
-  SFVAR(Window->CurLineWinAddr, 2, sizeof(*Window), Window),
+  SFVARN(Window->XStart, 2, sizeof(*Window), Window, "Window->XStart"),
+  SFVARN(Window->XEnd, 2, sizeof(*Window), Window, "Window->XEnd"),
+  SFVARN(Window->CurXStart, 2, sizeof(*Window), Window, "Window->CurXStart"),
+  SFVARN(Window->CurXEnd, 2, sizeof(*Window), Window, "Window->CurXEnd"),
+  SFVARN(Window->CurLineWinAddr, 2, sizeof(*Window), Window, "Window->CurLineWinAddr"),
 
   SFEND
  };
@@ -6675,7 +7272,7 @@ void VDP2REND_StateAction(StateMem* sm, const unsigned load, const bool data_onl
  {
   for(unsigned i = 0; i < 0x100; i++)
   {
-   RegsWrite(i << 1, rr[i]);
+   RegsWrite(lr, i << 1, rr[i]);
   }
  }
 
@@ -6686,6 +7283,15 @@ void VDP2REND_StateAction(StateMem* sm, const unsigned load, const bool data_onl
   memcpy(VRAM, vr, sizeof(VRAM));
   memcpy(CRAM, cr, sizeof(CRAM));
 
-  RecalcColorCache();
+  RecalcColorCache(lr);
+
+#ifdef HAVE_VDP1_HWR
+  {
+   unsigned i;
+
+   for(i = 1; i < LineThreads; i++)
+    CopyState(Cons[i].lr, lr);
+  }
+#endif
  }
 }

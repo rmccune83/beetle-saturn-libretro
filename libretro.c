@@ -543,6 +543,34 @@ static void check_variables(bool startup)
       var.value = NULL;
       setting_vdp1_mesh_blend = (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value
             && !strcmp(var.value, "enabled"));
+
+      var.key = "beetle_saturn_vdp1_subpixel";
+      var.value = NULL;
+      setting_vdp1_subpixel = (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value
+            && !strcmp(var.value, "enabled"));
+
+      var.key = "beetle_saturn_vdp1_sprite_filter";
+      var.value = NULL;
+      setting_vdp1_sprite_filter = (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value
+            && !strcmp(var.value, "enabled"));
+
+      var.key = "beetle_saturn_vdp2_rotation_hires";
+      var.value = NULL;
+      setting_vdp2_rotation_hires = (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value
+            && !strcmp(var.value, "enabled"));
+
+      var.key = "beetle_saturn_vdp2_threads";
+      var.value = NULL;
+      setting_vdp2_threads = 1;
+      if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+      {
+         /* "auto", or "1" to "8" */
+         const int n = atoi(var.value);
+         if (!strcmp(var.value, "auto"))
+            setting_vdp2_threads = 0;
+         else if (n >= 1 && n <= 8)
+            setting_vdp2_threads = (unsigned)n;
+      }
 #endif
 
       /* The DSP JIT switches are startup-only.  Every decoded SCU
