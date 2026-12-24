@@ -230,10 +230,13 @@ void VDP1_Reset(bool powering_up)
   EWLR = 0;
   EWRR = 0;
 
+  /* Some games draw inside the user clip before ever setting it, so
+     start with one that covers the framebuffer: 0x3FF passes both the
+     10-bit per-pixel test and the 13-bit pre-clip test. */
   VDP1_UserClipX0 = 0;
   VDP1_UserClipY0 = 0;
-  VDP1_UserClipX1 = 0;
-  VDP1_UserClipY1 = 0;
+  VDP1_UserClipX1 = 0x3FF;
+  VDP1_UserClipY1 = 0x3FF;
 
   VDP1_SysClipX = 0;
   VDP1_SysClipY = 0;

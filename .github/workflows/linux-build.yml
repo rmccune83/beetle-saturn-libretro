@@ -4,7 +4,12 @@ name: Linux build and thread tests
 # GCC 9 through the binutils 2.26 assembler, where code needing a newer
 # assembler fails only at the LTO link.  thread-tests runs the
 # deterministic thread, CD and codec checks threaded and synchronous, and
-# the save writer on Linux and under Wine.
+# the save writer and the calendar RTC start time on Linux and under Wine.
+# sh2-multiplier runs the SH-2 multiplier test on the stand-in BIOS: JIT
+# against interpreter, a save and reload, and the pinned timing.
+# vdp2-slots runs the VDP2 cycle pattern slot test on its stand-in BIOS:
+# a bitmap read in later slots of a bank's cycle pattern against the same
+# bitmap read in the first.
 
 on:
   push:
@@ -55,3 +60,23 @@ jobs:
         env:
           MINGW: 1
         run: sh tools/save_writer_test.sh
+      - name: Calendar RTC on Linux and under Wine
+        env:
+          MINGW: 1
+        run: sh tools/calendar_rtc_test.sh
+
+  sh2-multiplier:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: SH-2 multiplier, JIT against interpreter
+        run: sh tools/sh2_mult_test.sh
+
+  vdp2-slots:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: VDP2 bitmap reads by cycle pattern slot
+        run: sh tools/vdp2_slot_test.sh

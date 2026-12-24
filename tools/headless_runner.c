@@ -44,10 +44,22 @@
 **                           number) on port 0 for frames N..N+9.  A
 **                           comma-separated list (N:B,N:B:L,...) holds
 **                           each in turn; L frames instead of 10.
+**   RUNNER_INPUT=F:L:B,...  hold joypad button B on port 0 for frames F..F+L-1;
+**                           as many holds as needed, overlapping is fine.
+**   RUNNER_SHOTS=DIR:N      write every Nth frame to DIR/<frame>.ppm.
 **   RUNNER_RELOAD=N         after the run, unload the game, deinit, init,
 **                           load it again and run N more frames, all in
 **                           one process (a frontend opening a second
 **                           game).
+**   RUNNER_RELOAD_EVERY=N   every N frames save the state, unload and
+**                           reload the content and load the state back:
+**                           a run that agrees with one without it shows
+**                           the state restores everything, mid-instruction
+**                           slave SH-2 resume points included.
+**   RUNNER_RAM_WORDS=O:N    after the last frame, print N big-endian 32-bit
+**                           words of work RAM from byte offset O (hex; the
+**                           high bank is at 100000), to check what a test
+**                           program left there.
 **   RUNNER_VERBOSE=1        pass the core's info-level log through.
 **   RUNNER_REALTIME=1       Windows: leave the core's time() alone.  By
 **                           default its imports of time() are pinned to
@@ -256,6 +268,8 @@ static bool env_cb(unsigned cmd, void* data)
 
 static const char* dump_path;
 static unsigned long dump_at;	/* frames_run of the last frame */
+static const char* shot_dir; static unsigned long shot_every;
+static void write_ppm(const char* path, const void* d, unsigned w, unsigned h, size_t p);
 static int frame_hash;
 static void video_cb(const void* d, unsigned w, unsigned h, size_t p)
 {
@@ -284,8 +298,19 @@ static void video_cb(const void* d, unsigned w, unsigned h, size_t p)
    printf("frame %6lu %ux%u %016llx\n", frames_run, w, h, (unsigned long long)fh);
   }
  }
- if(!dump_path || !d || frames_run != dump_at) return;
- FILE* f = fopen(dump_path, "wb"); unsigned y, x;
+ if(!d) return;
+ if(shot_every && (frames_run % shot_every) == 0)
+ {
+  char name[1024];
+  snprintf(name, sizeof(name), "%s/%06lu.ppm", shot_dir, frames_run);
+  write_ppm(name, d, w, h, p);
+ }
+ if(!dump_path || frames_run != dump_at) return;
+ write_ppm(dump_path, d, w, h, p);
+}
+static void write_ppm(const char* path, const void* d, unsigned w, unsigned h, size_t p)
+{
+ FILE* f = fopen(path, "wb"); unsigned y, x;
  if(!f) return;
  fprintf(f, "P6\n%u %u\n255\n", w, h);
  /* A row per fwrite: a pixel per call took minutes for a 4x frame. */
@@ -320,13 +345,18 @@ static void audio_cb(int16_t l, int16_t r) { (void)l;(void)r; }
 static void input_poll_cb(void) {}
 #define MAX_PRESSES 256
 static long press_frame[MAX_PRESSES], press_len[MAX_PRESSES]; static unsigned press_id[MAX_PRESSES], press_count;
+/* RUNNER_INPUT holds: button `id` on port 0 for frames [from, from + len). */
+static struct { long from, len; unsigned id; } holds[64]; static int nholds;
 static int16_t input_state_cb(unsigned port, unsigned dev, unsigned idx, unsigned id)
 {
- unsigned i, mask = 0;
+ unsigned i, mask = 0; int k;
  (void)dev;(void)idx;
  if(port) return 0;
  for(i = 0; i < press_count; i++)
   if((long)frames_run >= press_frame[i] && (long)frames_run < press_frame[i] + press_len[i]) mask |= 1u << press_id[i];
+ for(k = 0; k < nholds; k++)
+  if((long)frames_run >= holds[k].from && (long)frames_run < holds[k].from + holds[k].len)
+   mask |= 1u << holds[k].id;
  if(id == RETRO_DEVICE_ID_JOYPAD_MASK) return (int16_t)mask;
  return id < 16 && ((mask >> id) & 1);
 }
@@ -356,6 +386,8 @@ typedef void (*retro_unload_game_t)(void);
 typedef void (*retro_get_system_av_info_t)(struct retro_system_av_info*);
 typedef size_t (*retro_serialize_size_t)(void);
 typedef bool (*retro_serialize_t)(void*, size_t);
+typedef void* (*retro_get_memory_data_t)(unsigned);
+typedef bool (*retro_unserialize_t)(const void*, size_t);
 
 /* FNV-1a over a savestate: the whole machine, so two runs that agree on
  * every hash agree on everything the emulator considers state. */
@@ -398,6 +430,26 @@ int main(int argc, char** argv)
  if(!getenv("RUNNER_SYSDIR")) sysdir = "Z:\\home\\claude\\sys";
 #endif
  dump_path = getenv("RUNNER_DUMP");
+ if(getenv("RUNNER_SHOTS"))
+ {
+  /* DIR:N - every Nth frame to DIR/<frame>.ppm */
+  char* spec = strdup(getenv("RUNNER_SHOTS")); char* c = strrchr(spec, ':');
+  if(c) { *c = 0; shot_every = strtoul(c + 1, NULL, 10); shot_dir = spec; }
+ }
+ if(getenv("RUNNER_INPUT"))
+ {
+  /* FROM:LEN:BUTTON,... - BUTTON is a RETRO_DEVICE_ID_JOYPAD_* number */
+  const char* q = getenv("RUNNER_INPUT");
+  while(*q && nholds < 64)
+  {
+   holds[nholds].from = strtol(q, (char**)&q, 10); if(*q == ':') q++;
+   holds[nholds].len  = strtol(q, (char**)&q, 10); if(*q == ':') q++;
+   holds[nholds].id   = (unsigned)strtoul(q, (char**)&q, 10);
+   nholds++;
+   while(*q && *q != ',') q++;
+   if(*q == ',') q++;
+  }
+ }
  frame_hash = getenv("RUNNER_FRAME_HASH") != NULL;
  lend_every = getenv("RUNNER_LEND") ? atoi(getenv("RUNNER_LEND")) : 0;
  lend_pad   = getenv("RUNNER_LEND_PAD") ? atoi(getenv("RUNNER_LEND_PAD")) : 0;
@@ -415,7 +467,7 @@ int main(int argc, char** argv)
 #endif
  SYM(retro_set_environment) SYM(retro_set_video_refresh) SYM(retro_set_audio_sample) SYM(retro_set_audio_sample_batch)
  SYM(retro_set_input_poll) SYM(retro_set_input_state) SYM(retro_init) SYM(retro_deinit) SYM(retro_load_game)
- SYM(retro_run) SYM(retro_unload_game) SYM(retro_get_system_av_info) SYM(retro_serialize_size) SYM(retro_serialize)
+ SYM(retro_run) SYM(retro_unload_game) SYM(retro_get_system_av_info) SYM(retro_serialize_size) SYM(retro_serialize) SYM(retro_get_memory_data) SYM(retro_unserialize)
  p_retro_set_environment(env_cb);
  p_retro_set_video_refresh(video_cb);
  p_retro_set_audio_sample(audio_cb);
@@ -435,6 +487,7 @@ int main(int argc, char** argv)
   const char* he = getenv("RUNNER_HASH_EVERY"); int every = he ? atoi(he) : 0;
   void* sbuf = NULL; size_t scap = 0;
   int ftime = getenv("RUNNER_FRAMETIME") != NULL;
+  const int reload_every = getenv("RUNNER_RELOAD_EVERY") ? atoi(getenv("RUNNER_RELOAD_EVERY")) : 0;
   double* ft = ftime ? (double*)malloc(sizeof(double) * (frames > 0 ? frames : 1)) : NULL;
   for(i = 0; i < frames; i++)
   {
@@ -449,6 +502,16 @@ int main(int argc, char** argv)
    else
    p_retro_run();
    frames_run++;
+   if(reload_every && ((i + 1) % reload_every) == 0)
+   {
+    const size_t n = p_retro_serialize_size();
+    void* b = malloc(n);
+    if(!b || !p_retro_serialize(b, n)) { fprintf(stderr, "frame %d: serialize failed\n", i + 1); return 4; }
+    p_retro_unload_game();
+    if(!p_retro_load_game(&gi)) { fprintf(stderr, "frame %d: reload failed\n", i + 1); return 4; }
+    if(!p_retro_unserialize(b, n)) { fprintf(stderr, "frame %d: unserialize failed\n", i + 1); return 4; }
+    free(b);
+   }
    if(lend_data) { fprintf(stderr, "frame %lu: lent buffer never pushed\n", frames_run); return 3; }
    if(every && ((i + 1) % every) == 0)
     printf("frame %6d state %016llx\n", i + 1, (unsigned long long)hash_state(p_retro_serialize_size, p_retro_serialize, &sbuf, &scap));
@@ -471,6 +534,20 @@ int main(int argc, char** argv)
   fprintf(stderr, "%d frames in %.2f s = %.1f fps (%.2fx realtime at %.2f fps)\n", frames, s, frames / s, (frames / s) / av.timing.fps, av.timing.fps);
   if(lend_every)
    fprintf(stderr, "lent %lu: %lu pushed zero-copy, %lu duped\n", lend_asked, lend_zero_copy, lend_dupes);
+ }
+ if(getenv("RUNNER_RAM_WORDS"))
+ {
+  const unsigned char* ram = (const unsigned char*)p_retro_get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
+  unsigned long off = strtoul(getenv("RUNNER_RAM_WORDS"), NULL, 16);
+  const char* c = strchr(getenv("RUNNER_RAM_WORDS"), ':');
+  unsigned long n = c ? strtoul(c + 1, NULL, 10) : 1, w;
+  for(w = 0; ram && w < n; w++)
+  {
+   /* the core keeps work RAM as host-order 16-bit words */
+   const unsigned long o = off + w * 4;
+   const unsigned hi = ram[o] | (ram[o + 1] << 8), lo = ram[o + 2] | (ram[o + 3] << 8);
+   printf("ram %06lx %04x%04x\n", o, hi, lo);
+  }
  }
  if(wav_f) { wav_header(wav_f, (unsigned)(av.timing.sample_rate + 0.5), wav_frames); fclose(wav_f); }
  if(getenv("RUNNER_RELOAD"))

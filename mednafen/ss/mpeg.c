@@ -162,6 +162,10 @@ static uint32_t CardROMSize;
    0xE2 has read the program out. */
 static uint16_t AuthState;
 
+/* The card is on: INIT with CR2 bit 0 set on an authenticated card turns
+   it on, and INIT without it turns it off. */
+static bool CardOn;
+
 /* MPEG interrupt register.  24 bits wide: CR1's low byte carries bits
    23..16 and CR2 carries bits 15..0.  Bit assignments are SBL 6.01's
    CDC_MPINT_*, mirrored into mpeg.h. */
@@ -302,6 +306,7 @@ static uint32_t VBVBytes;      /* 0 until a sequence header is seen */
 static uint8_t  SeqHdr[8];
 static uint8_t  SeqHdrFill = 8;
 static uint32_t SyncWait;
+static uint32_t ASyncWait;     /* picture periods audio has waited for video */
 
 /*
    End of a video sequence.  rmpeg1_video holds an I or P picture back
@@ -380,32 +385,30 @@ static uint32_t FrameRateDen = 1001;
 /*
    Decoded picture.
 
-   The VDP2 render thread draws the card's picture straight out of these
-   planes; nothing copies them for it.  RGB555 and luma are each double
-   buffered: MPEG_LatchFrame(), called by VDP2 at the start of a frame,
-   marks the front plane as the one being drawn, and the emulation
-   thread only ever writes the other one, then makes it the front.  Both
-   the latch and every write happen on the emulation thread, so the
-   indices need no atomics; the render thread only ever sees the latched
-   plane, and only after VDP2REND_EndFrame has waited for the previous
-   frame's lines.  A second decode within one VDP2 frame rewrites the
-   unlatched plane again, which nothing is reading.
-
-   The two are flipped independently because SET_FADE on a held picture
-   makes new RGB from the same luma.  The chroma planes are kept at
-   their native 4:2:0 size for that re-gain only; VDP2 never reads them.
+   The VDP2 render thread draws the card's picture straight out of the
+   RGB555 planes and, for the luminance key, the decoder's own luma
+   plane; nothing copies either for it.  RGB555 is double buffered:
+   MPEG_LatchFrame(), called by VDP2 at the start of a frame, marks the
+   front plane as the one being drawn, and the emulation thread only ever
+   writes the other one, then makes it the front.  The decoder keeps the
+   front picture's planes and the latched one's by a hold each, and
+   decodes on into others: the luma VDP2 reads stays as it is, and the
+   front picture's planes are there for a SET_FADE to make new RGB from.
+   Both the latch and every write happen on the emulation thread, so the
+   indices and holds need no atomics; the render thread only ever sees
+   the latched planes, and only after VDP2REND_EndFrame has waited for
+   the previous frame's lines.
 */
 #define MPEG_PIC_PIXELS   (MPEG_MAX_WIDTH * MPEG_MAX_HEIGHT)
-#define MPEG_CHROMA_PITCH (MPEG_MAX_WIDTH / 2)
-#define MPEG_CHROMA_SIZE  (MPEG_CHROMA_PITCH * (MPEG_MAX_HEIGHT / 2))
 
-static uint8_t  *FrameMem;          /* one allocation backs every plane */
+static uint8_t  *FrameMem;          /* one allocation backs both RGB planes */
 static uint16_t *FrameRGB[2];
-static uint8_t  *FrameY[2];
-static uint8_t  *FrameCb;
-static uint8_t  *FrameCr;
 static uint8_t   RGBFront, RGBLatched;
-static uint8_t   YFront, YLatched;
+/* The front and the latched picture as the decoder gave them out, and
+   the holds that keep them there; -1 for none.  The two share a hold
+   while they are the same picture. */
+static rmpeg1_video_frame_t PicFront, PicLatched;
+static int       HoldFront = -1, HoldLatched = -1;
 static bool      FrameItpCH;        /* CDC_MPITP_CH the chroma was converted with */
 static uint32_t  FrameW, FrameH;
 static bool      FrameValid;
@@ -417,6 +420,7 @@ static void ResetSync(void)
    VBVBytes     = 0;
    SeqHdrFill   = 8;
    SyncWait     = 0;
+   ASyncWait    = 0;
    SeqEndPending = false;
    DecodePending = false;
 }
@@ -490,6 +494,22 @@ static MDFN_HOT uint32_t FIFO_Peek(const MPEG_FIFO *f, uint8_t *dst, uint32_t le
    }
 
    return got;
+}
+
+/* The front len bytes as one run for a decoder to read: lent where they
+   lie in the ring, and gathered into stage only when the ring's end
+   splits them. */
+static MDFN_HOT const uint8_t *FIFO_Window(const MPEG_FIFO *f, uint8_t *stage, uint32_t len)
+{
+   if(!f->data || !len)
+      return stage;
+
+   if(f->rp + len <= f->size)
+      return f->data + f->rp;
+
+   FIFO_Peek(f, stage, len);
+
+   return stage;
 }
 
 static MDFN_HOT void FIFO_Drop(MPEG_FIFO *f, uint32_t len)
@@ -617,7 +637,7 @@ bool MPEG_Init(RFILE *rom_fp)
       goto fail;
 
    Video = rmpeg1_video_init();
-   if(!Video)
+   if(!Video || !rmpeg1_video_set_holds(Video, 2))
       goto fail;
 
    Audio = rmp3_stream_new();
@@ -632,25 +652,16 @@ bool MPEG_Init(RFILE *rom_fp)
 
    /* Allocated once here and never resized: the largest picture fits,
       so nothing is allocated while a movie plays. */
-   FrameMem = (uint8_t*)malloc(2 * MPEG_PIC_PIXELS * sizeof(uint16_t)
-                             + 2 * MPEG_PIC_PIXELS
-                             + 2 * MPEG_CHROMA_SIZE);
+   FrameMem = (uint8_t*)calloc(2 * MPEG_PIC_PIXELS, sizeof(uint16_t));
    if(!FrameMem)
       goto fail;
 
    FrameRGB[0] = (uint16_t*)FrameMem;
    FrameRGB[1] = FrameRGB[0] + MPEG_PIC_PIXELS;
-   FrameY[0]   = (uint8_t*)(FrameRGB[1] + MPEG_PIC_PIXELS);
-   FrameY[1]   = FrameY[0] + MPEG_PIC_PIXELS;
-   FrameCb     = FrameY[1] + MPEG_PIC_PIXELS;
-   FrameCr     = FrameCb + MPEG_CHROMA_SIZE;
-
-   memset(FrameMem, 0, 2 * MPEG_PIC_PIXELS * sizeof(uint16_t) + 2 * MPEG_PIC_PIXELS);
-   memset(FrameCb, 128, 2 * MPEG_CHROMA_SIZE);
 
    /* Nothing is latched yet; writes go to plane 0 first. */
-   RGBFront = YFront = 0;
-   RGBLatched = YLatched = 1;
+   RGBFront   = 0;
+   RGBLatched = 1;
 
    MPEG_Reset(true);
 
@@ -669,7 +680,9 @@ void MPEG_Kill(void)
 
    if(Video)
       rmpeg1_video_free(Video);
-   Video = NULL;
+   Video       = NULL;
+   HoldFront   = -1;
+   HoldLatched = -1;
 
    if(Audio)
       rmp3_stream_free(Audio);
@@ -691,8 +704,6 @@ void MPEG_Kill(void)
       free(FrameMem);
    FrameMem    = NULL;
    FrameRGB[0] = FrameRGB[1] = NULL;
-   FrameY[0]   = FrameY[1]   = NULL;
-   FrameCb     = FrameCr     = NULL;
 
    Present = false;
 }
@@ -702,6 +713,7 @@ void MPEG_Reset(bool powering_up)
    unsigned i;
 
    AuthState    = 0;
+   CardOn       = false;
 
    IntFlags     = 0;
    IntMask      = 0;
@@ -896,18 +908,18 @@ uint16_t MPEG_GetAuth(void)
 
    HIRQ_MPST is what tells the host to go and read GET_INTERRUPT -- SBL
    names it "notification of MPEG interrupt status" -- so it follows the
-   masked pending set, not the raw one.  Without this a title that waits
+   factors the mask selects.  Without this a title that waits
    on a decode-complete interrupt hangs at exactly the point where
    everything else is working, which is why it is raised here rather
    than anywhere convenient.
 */
 static void RaiseInt(uint32_t bits)
 {
-   const uint32_t before = IntFlags & IntMask;
-
    IntFlags |= bits;
 
-   if((IntFlags & IntMask) != before)
+   /* Each time a factor under its mask bit is set, also one the host
+      has not read since it was last set. */
+   if(bits & IntMask)
       PendingHIRQ |= MPEG_HIRQ_MPST;
 }
 
@@ -966,7 +978,9 @@ bool MPEG_Command(uint8_t cmd, const uint16_t cd[4],
 
       case MPEG_CMD_GET_INTERRUPT:
       {
-         const uint32_t pending = IntFlags & IntMask;
+         /* Every factor set, under the mask or not.  The mask selects
+            only the factors that raise MPST. */
+         const uint32_t pending = IntFlags & 0xFFFFFF;
 
          out[0] = ((uint16_t)base_status << 8) | ((pending >> 16) & 0xFF);
          out[1] = (uint16_t)pending;
@@ -996,6 +1010,8 @@ bool MPEG_Command(uint8_t cmd, const uint16_t cd[4],
          out[2] = 0;
          out[3] = 0;
 
+         CardOn = AuthState && (cd[1] & 0x0001);
+
          IntFlags    = 0;
          PendingHIRQ = 0;
 
@@ -1020,6 +1036,14 @@ bool MPEG_Command(uint8_t cmd, const uint16_t cd[4],
 
          VState       = MPEG_ASTV_STOP;
          AState       = MPEG_ASTV_STOP;
+
+         /* Both parts stop with no connection, current or next. */
+         for(which = 0; which < 2; which++)
+         {
+            Con[which].audbufnum = MPEG_NUL_SEL;
+            Con[which].vidbufnum = MPEG_NUL_SEL;
+         }
+
          UpdateActionStatus();
          PictureInfo  = 0;
          AudioStatus  = MPEG_STA_BEMPTY;
@@ -1143,30 +1167,57 @@ bool MPEG_Command(uint8_t cmd, const uint16_t cd[4],
       break;
 
       case MPEG_CMD_SET_CONNECTION:
+      {
+         /* Bit 7 of a part's mode leaves that part alone. */
+         const bool aud = !(cd[0] & 0x80);
+         const bool vid = !(cd[2] & 0x80);
+
          which = (cd[2] >> 8) ? 1 : 0;
 
-         Con[which].audcon    = cd[0] & 0xFF;
-         Con[which].audlay    = cd[1] >> 8;
-         Con[which].audbufnum = cd[1] & 0xFF;
-         Con[which].vidcon    = cd[2] & 0xFF;
-         Con[which].vidlay    = cd[3] >> 8;
-         Con[which].vidbufnum = cd[3] & 0xFF;
+         if(aud)
+         {
+            Con[which].audcon    = cd[0] & 0xFF;
+            Con[which].audlay    = cd[1] >> 8;
+            Con[which].audbufnum = cd[1] & 0xFF;
+         }
+
+         if(vid)
+         {
+            Con[which].vidcon    = cd[2] & 0xFF;
+            Con[which].vidlay    = cd[3] >> 8;
+            Con[which].vidbufnum = cd[3] & 0xFF;
+         }
 
          /* Registering the current stream starts preparation. */
          if(!which)
          {
+            /* Partition 0xFF cuts the connection, and a cut during
+               preparation stops the part. */
+            if(vid && Con[0].vidbufnum == MPEG_NUL_SEL
+               && (VState == MPEG_ASTV_PRE1 || VState == MPEG_ASTV_PRE2))
+               VState = MPEG_ASTV_STOP;
+            if(aud && Con[0].audbufnum == MPEG_NUL_SEL
+               && (AState == MPEG_ASTV_PRE1 || AState == MPEG_ASTV_PRE2))
+               AState = MPEG_ASTV_STOP;
+
             /* A new stream: its first picture and first audio output
                are reported again (VOSTRT, AOSTRT), which is what the
                Video CD player waits for after a track change. */
-            if(Con[0].vidbufnum != MPEG_NUL_SEL && VState == MPEG_ASTV_STOP)
+            if(vid && Con[0].vidbufnum != MPEG_NUL_SEL && VState == MPEG_ASTV_STOP)
             {
                VState = MPEG_ASTV_PRE1;
                VPrepSectors = 0;
                VideoStarted = false;
                SyncWait = 0;
+               ASyncWait = 0;
             }
-            if(Con[0].audbufnum != MPEG_NUL_SEL && AState == MPEG_ASTV_STOP)
+            if(aud && Con[0].audbufnum != MPEG_NUL_SEL && AState == MPEG_ASTV_STOP)
             {
+               /* Input a stopped stream left undecoded would hold the
+                  new stream's sectors out, and its preparation waits
+                  for them. */
+               ClearAudioInput();
+               AudioStatus |= MPEG_STA_BEMPTY;
                AState = MPEG_ASTV_PRE1;
                APrepSectors = 0;
                AudioStarted = false;
@@ -1176,7 +1227,8 @@ bool MPEG_Command(uint8_t cmd, const uint16_t cd[4],
 
          MPEGReport(base_status, out);
          *hirq |= MPEG_HIRQ_MPCM;
-         break;
+      }
+      break;
 
       case MPEG_CMD_GET_CONNECTION:
          which = (cd[2] >> 8) ? 1 : 0;
@@ -1483,9 +1535,19 @@ bool MPEG_Command(uint8_t cmd, const uint16_t cd[4],
          /* A stopped stream switched onto a registered connection is
             registered again. */
          if(chg_a == MPEG_COF_CHG && Con[0].audbufnum != MPEG_NUL_SEL && AState == MPEG_ASTV_STOP)
+         {
             AState = MPEG_ASTV_PRE1;
+            APrepSectors = 0;
+            AudioStarted = false;
+         }
          if(chg_v == MPEG_COF_CHG && Con[0].vidbufnum != MPEG_NUL_SEL && VState == MPEG_ASTV_STOP)
+         {
             VState = MPEG_ASTV_PRE1;
+            VPrepSectors = 0;
+            VideoStarted = false;
+            SyncWait = 0;
+            ASyncWait = 0;
+         }
 
          UpdateActionStatus();
 
@@ -1498,9 +1560,12 @@ bool MPEG_Command(uint8_t cmd, const uint16_t cd[4],
          /* MPEG_CLV_VBV defers the clear to the next I or P picture.
             Nothing here tracks a pending clear across pictures, so it
             is treated as immediate; the difference is a frame of stale
-            data at a switch point. */
-         FIFO_Clear(&VFIFO);
-         VideoStatus |= MPEG_STV_BEMPTY;
+            data at a switch point.  CDC_PARA_NOCHG clears nothing. */
+         if(clr_v != MPEG_NOCHG8)
+         {
+            FIFO_Clear(&VFIFO);
+            VideoStatus |= MPEG_STV_BEMPTY;
+         }
 
          if(clr_v == MPEG_CLV_FRM)
          {
@@ -1700,7 +1765,7 @@ static MDFN_HOT void ScanVideoStartCodes(const uint8_t *data, uint32_t len)
 
 /* A sector reached the decoder for this stream.  Two sectors end
    preparation 1; audio then transfers, video waits in preparation 2 for
-   its start condition, checked in VideoTransfers(). */
+   its start condition, checked in VideoPrepared(). */
 static void StreamFed(bool video)
 {
    uint8_t *st = video ? &VState : &AState;
@@ -1722,9 +1787,11 @@ static void StreamFed(bool video)
    UpdateActionStatus();
 }
 
-/* Whether video may decode.  A stream with no connection is decoded as
-   it comes, which is how sectors fed directly are handled. */
-static bool VideoTransfers(void)
+/* Whether video has started its transfer, which it does from
+   preparation 2 once the STD buffer and 16 KiB more are buffered.  A
+   stream with no connection is decoded as it comes, which is how sectors
+   fed directly are handled. */
+static bool VideoPrepared(void)
 {
    if(VState == MPEG_ASTV_PRE1)
       return false;
@@ -1737,6 +1804,15 @@ static bool VideoTransfers(void)
       VState = MPEG_ASTV_TRNS;
       UpdateActionStatus();
    }
+
+   return true;
+}
+
+/* Whether video may decode. */
+static bool VideoTransfers(void)
+{
+   if(!VideoPrepared())
+      return false;
 
    /* Synchronous playback starts audio with the first picture, so the
       first picture waits for audio to be ready to start with it; a
@@ -1753,14 +1829,16 @@ static bool VideoTransfers(void)
 }
 
 /* Whether audio may decode: held until the first picture shows when
-   both streams play synchronously. */
+   both streams play synchronously.  A connection whose first picture
+   never comes stops holding audio after MPEG_SYNC_WAIT picture periods,
+   as video stops waiting for audio. */
 static bool AudioTransfers(void)
 {
    if(AState == MPEG_ASTV_PRE1 || AState == MPEG_ASTV_PRE2)
       return false;
 
    if(PlayMode == 0 && Con[0].vidbufnum != MPEG_NUL_SEL && Con[0].audbufnum != MPEG_NUL_SEL
-      && !VideoStarted)
+      && !VideoStarted && ASyncWait < MPEG_SYNC_WAIT)
       return false;
 
    return true;
@@ -1840,7 +1918,7 @@ void MPEG_FeedSector(const uint8_t *data, uint32_t len, uint8_t submode, uint8_t
       elementary stream through a Program Stream parser would find no
       pack headers and discard all of it.
    */
-   if((Con[0].vidlay & MPEG_LAY_MASK) == MPEG_LAY_ES
+   if(for_video && (Con[0].vidlay & MPEG_LAY_MASK) == MPEG_LAY_ES
       && Con[0].vidbufnum != MPEG_NUL_SEL)
    {
       ScanVideoStartCodes(data, len);
@@ -1865,7 +1943,7 @@ void MPEG_FeedSector(const uint8_t *data, uint32_t len, uint8_t submode, uint8_t
       return;
    }
 
-   if((Con[0].audlay & MPEG_LAY_MASK) == MPEG_LAY_ES
+   if(for_audio && (Con[0].audlay & MPEG_LAY_MASK) == MPEG_LAY_ES
       && Con[0].audbufnum != MPEG_NUL_SEL)
    {
       ADropped += FIFO_Write(&AFIFO, data, len);
@@ -1888,12 +1966,13 @@ void MPEG_FeedSector(const uint8_t *data, uint32_t len, uint8_t submode, uint8_t
       return;
    }
 
-   /* rmpeg1_ps_write() consumes less than len only when its buffer is
-      full, which means packets are waiting; drain and retry rather than
-      losing the tail. */
+   /* The sector is parsed where it lies: a packet whole within it is
+      taken from it, and the demuxer keeps only the unit it ends part
+      way into.  Every packet is drained below, so nothing points into
+      the sector once this returns. */
    while(len)
    {
-      size_t took = rmpeg1_ps_write(Demux, data, len);
+      size_t took = rmpeg1_ps_borrow(Demux, data, len);
 
       data += took;
       len  -= (uint32_t)took;
@@ -1903,7 +1982,7 @@ void MPEG_FeedSector(const uint8_t *data, uint32_t len, uint8_t submode, uint8_t
          switch(pkt.type)
          {
             case RMPEG1_PS_VIDEO:
-               if(StreamSelected(Stm[0].vidstmid, pkt.index, 0xE0))
+               if(for_video && StreamSelected(Stm[0].vidstmid, pkt.index, 0xE0))
                {
                   ScanVideoStartCodes(pkt.data, (uint32_t)pkt.size);
 
@@ -1923,7 +2002,7 @@ void MPEG_FeedSector(const uint8_t *data, uint32_t len, uint8_t submode, uint8_t
                break;
 
             case RMPEG1_PS_AUDIO:
-               if(StreamSelected(Stm[0].audstmid, pkt.index, 0xC0))
+               if(for_audio && StreamSelected(Stm[0].audstmid, pkt.index, 0xC0))
                {
                   ADropped += FIFO_Write(&AFIFO, pkt.data, (uint32_t)pkt.size);
 
@@ -1947,9 +2026,8 @@ void MPEG_FeedSector(const uint8_t *data, uint32_t len, uint8_t submode, uint8_t
          }
       }
 
-      /* No forward progress and nothing drained: the packet is larger
-         than the buffer, which rmpeg1_ps_init() already refused to make
-         possible.  Bail rather than spin. */
+      /* Not taken: the demuxer has parsed an end code and waits to be
+         reset. */
       if(!took)
          break;
    }
@@ -2182,50 +2260,39 @@ static void EmitRGB(uint16_t *dst,
 /* The plane the emulation thread may write: whichever one VDP2 has not
    latched. */
 #define RGB_BACK() (RGBLatched ^ 1)
-#define Y_BACK()   (YLatched ^ 1)
 
 /* New RGB for the picture on screen after a SET_FADE change, from the
-   luma and chroma it was decoded with.  The luma plane is not touched,
-   so it stays the front one. */
+   planes it was decoded into, which the decoder keeps for it. */
 static void ApplyGain(void)
 {
    const unsigned back = RGB_BACK();
 
-   EmitRGB(FrameRGB[back], FrameY[YFront], MPEG_MAX_WIDTH,
-           FrameCb, FrameCr, MPEG_CHROMA_PITCH, FrameW, FrameH, FrameItpCH);
+   EmitRGB(FrameRGB[back], PicFront.y, PicFront.y_stride, PicFront.cb,
+           PicFront.cr, PicFront.c_stride, FrameW, FrameH, FrameItpCH);
    RGBFront = (uint8_t)back;
 }
 
 /*
-   A decoded picture becomes the front one.  The decoder's planes are
-   read once: the luma rows and the native-size chroma rows are kept
-   for the luminance key and for a later SET_FADE, and the RGB is made
-   from the decoder's own planes in the same go.
+   A decoded picture becomes the front one: its RGB is made from the
+   decoder's planes, and the decoder keeps those planes, for the
+   luminance key and a later SET_FADE, until a newer picture is the
+   front and VDP2 has let go of it.
 */
 static void ConvertFrame(const rmpeg1_video_frame_t *f)
 {
-   unsigned y;
    unsigned w = f->width;
    unsigned h = f->height;
-   const unsigned yb = Y_BACK();
    const unsigned rb = RGB_BACK();
-   unsigned cw, ch;
 
    if(w > MPEG_MAX_WIDTH)  w = MPEG_MAX_WIDTH;
    if(h > MPEG_MAX_HEIGHT) h = MPEG_MAX_HEIGHT;
 
-   cw = (w + 1) >> 1;
-   ch = (h + 1) >> 1;
-
-   for(y = 0; y < h; y++)
-      memcpy(FrameY[yb] + (size_t)y * MPEG_MAX_WIDTH,
-             f->y + (size_t)y * f->y_stride, w);
-
-   for(y = 0; y < ch; y++)
-   {
-      memcpy(FrameCb + (size_t)y * MPEG_CHROMA_PITCH, f->cb + (size_t)y * f->c_stride, cw);
-      memcpy(FrameCr + (size_t)y * MPEG_CHROMA_PITCH, f->cr + (size_t)y * f->c_stride, cw);
-   }
+   /* With the picture before released unless latched, a hold is free:
+      the front and the latched picture take two at most. */
+   if(HoldFront >= 0 && HoldFront != HoldLatched)
+      rmpeg1_video_release(Video, HoldFront);
+   HoldFront = rmpeg1_video_hold(Video, f);
+   PicFront  = *f;
 
    /* CDC_MPITP_CH is sampled per picture, as before; vertical chroma
       interpolation (CDC_MPITP_CV) is not done yet. */
@@ -2236,7 +2303,6 @@ static void ConvertFrame(const rmpeg1_video_frame_t *f)
 
    FrameW   = w;
    FrameH   = h;
-   YFront   = (uint8_t)yb;
    RGBFront = (uint8_t)rb;
 
    /* The display window follows the decoded picture unless SET_WINDOW
@@ -2292,6 +2358,27 @@ static void ARing_Push(const int16_t *pcm, uint32_t frames, uint32_t channels)
       ARing_WP = (ARing_WP + 1) % MPEG_ARING_FRAMES;
       ARing_Count++;
    }
+}
+
+/* Frames the decoder wrote at the ring's write position, in the stream's
+   own channel layout, become the ring's: a mono stream's are spread to
+   pairs where they lie, from the last one back. */
+static void ARing_Commit(uint32_t frames, uint32_t channels)
+{
+   if(channels < 2)
+   {
+      int16_t *p = ARing + ARing_WP * 2;
+      uint32_t i = frames;
+
+      while(i--)
+         p[i * 2 + 1] = p[i * 2] = p[i];
+   }
+
+   ARing_WP += frames;
+   if(ARing_WP >= MPEG_ARING_FRAMES)
+      ARing_WP -= MPEG_ARING_FRAMES;
+
+   ARing_Count += frames;
 }
 
 /* Mute is live rather than baked in on the way to the ring, so a title
@@ -2422,15 +2509,20 @@ static void RunAudio(void)
       uint32_t take  = (avail > sizeof(staging)) ? (uint32_t)sizeof(staging) : avail;
       size_t   read  = 0;
       size_t   wrote = 0;
+      int16_t *pcm   = APCM;
       int      st;
 
       if(!take && !AEndPending)
          break;
 
-      FIFO_Peek(&AFIFO, staging, take);
+      rmp3_stream_set_in(Audio, FIFO_Window(&AFIFO, staging, take), take);
+      /* The decoder writes into the ring itself where the run up to
+         the ring's end takes a whole frame.  The ring is under its hold
+         level here, so that run is free. */
+      if(ARing && ARing_WP + RMP3_MAX_SAMPLES_PER_FRAME / 2 <= MPEG_ARING_FRAMES)
+         pcm = ARing + ARing_WP * 2;
 
-      rmp3_stream_set_in(Audio, staging, take);
-      rmp3_stream_set_out_s16(Audio, APCM, RMP3_MAX_SAMPLES_PER_FRAME / 2);
+      rmp3_stream_set_out_s16(Audio, pcm, RMP3_MAX_SAMPLES_PER_FRAME / 2);
 
       /* The window holds the rest of the stream that ended. */
       if(AEndPending && take == avail)
@@ -2458,7 +2550,10 @@ static void RunAudio(void)
          if(!ARateStep)
             ARateStep = 1U << 16;
 
-         ARing_Push(APCM, (uint32_t)wrote, AudioChannels);
+         if(pcm == APCM)
+            ARing_Push(APCM, (uint32_t)wrote, AudioChannels);
+         else
+            ARing_Commit((uint32_t)wrote, AudioChannels);
 
          AudioStatus = MPEG_STA_DEC | MPEG_STA_OUTL
                      | ((AudioChannels >= 2) ? MPEG_STA_OUTR : 0);
@@ -2498,13 +2593,19 @@ static void RunAudio(void)
 
 bool MPEG_RunFrame(void)
 {
-   uint8_t staging[8192];
    rmpeg1_video_frame_t frame;
    bool produced = false;
    bool flushed  = false;
 
    if(!Present || !Video)
       return false;
+
+   /* A picture period that audio, ready to start, spends waiting for
+      the first picture. */
+   if(!VideoStarted && AState == MPEG_ASTV_TRNS && PlayMode == 0
+      && Con[0].vidbufnum != MPEG_NUL_SEL && Con[0].audbufnum != MPEG_NUL_SEL
+      && ASyncWait < MPEG_SYNC_WAIT)
+      ASyncWait++;
 
    RunAudio();
 
@@ -2529,15 +2630,23 @@ bool MPEG_RunFrame(void)
    if(!VideoTransfers())
       return false;
 
-   /* Push video ES until a picture pops out.  rmpeg1_video holds a
-      window internally and reports a short write when it is full, which
-      is the signal to stop feeding and drain. */
+   /* The decoder reads the video buffer where it lies until a picture
+      comes out, and the buffer gives up what it has read.  The span up
+      to the ring's end is lent as one that ends there: the decoder keeps
+      the unit it ends part way into, to complete from the ring's start. */
    for(;;)
    {
-      uint32_t take;
-      size_t   took;
+      const uint32_t run  = (VFIFO.size - VFIFO.rp < VFIFO.count)
+                          ? VFIFO.size - VFIFO.rp : VFIFO.count;
+      const bool     ends = run < VFIFO.count;
+      size_t         used = 0;
+      int            got  = rmpeg1_video_decode_lent(Video,
+                               run ? VFIFO.data + VFIFO.rp : NULL, run, ends,
+                               &used, &frame);
 
-      if(rmpeg1_video_decode(Video, &frame))
+      FIFO_Drop(&VFIFO, (uint32_t)used);
+
+      if(got)
       {
          /* Freeze holds the displayed picture while decoding
             continues, which is what separates strobe playback from slow
@@ -2578,32 +2687,20 @@ bool MPEG_RunFrame(void)
          break;
       }
 
-      if(!VFIFO.count)
-      {
-         /* Everything up to the sequence end is in the decoder: let it
-            release the picture it holds back, once. */
-         if(SeqEndPending && !flushed)
-         {
-            rmpeg1_video_flush(Video);
-            flushed = true;
-            continue;
-         }
+      /* What follows is at the ring's start. */
+      if(ends && used)
+         continue;
 
-         break;
+      /* The decoder has read all it can of the stream up to the
+         sequence end: let it release the picture it holds back, once. */
+      if(SeqEndPending && !flushed)
+      {
+         rmpeg1_video_flush(Video);
+         flushed = true;
+         continue;
       }
 
-      take = VFIFO.count;
-      if(take > sizeof(staging))
-         take = (uint32_t)sizeof(staging);
-
-      FIFO_Peek(&VFIFO, staging, take);
-      took = rmpeg1_video_write(Video, staging, take);
-      FIFO_Drop(&VFIFO, (uint32_t)took);
-
-      /* Window full and no picture ready: the decoder needs a start
-         code it has not seen.  Nothing more to do this call. */
-      if(!took)
-         break;
+      break;
    }
 
    if(flushed)
@@ -2723,6 +2820,16 @@ void MPEG_Update(int64_t clocks)
 
       VCounter = (uint16_t)(VCounter + 1);
 
+      /* The CD block raises MPCM at each interval while the card is on,
+         not only after a command. */
+      if(CardOn)
+         PendingHIRQ |= MPEG_HIRQ_MPCM;
+
+      /* Video in preparation 2 starts its transfer at an interval,
+         whether or not a picture is decoded in it: paused, in slow
+         playback or with host-synced decode too. */
+      VideoPrepared();
+
       /* Host-synced decode: the card waits for OUT_DECSYNC rather than
          decoding on its own VSYNC.  VCounter still advances, since it
          counts display intervals and not pictures. */
@@ -2754,27 +2861,39 @@ void MPEG_Update(int64_t clocks)
    }
 }
 
-const uint8_t *MPEG_GetFrameLuma(void)
+const uint8_t *MPEG_GetFrameLuma(uint32_t *pitch)
 {
-   return FrameValid ? FrameY[YFront] : NULL;
+   if(pitch)
+      *pitch = FrameValid ? PicFront.y_stride : 0;
+   return FrameValid ? PicFront.y : NULL;
 }
 
-const uint16_t *MPEG_LatchFrame(const uint8_t **luma, uint32_t *width, uint32_t *height)
+const uint16_t *MPEG_LatchFrame(const uint8_t **luma, uint32_t *luma_pitch,
+                                uint32_t *width, uint32_t *height)
 {
+   /* VDP2 lets go of the picture it had; it keeps the front one now, if
+      there is one.  The render thread is idle here. */
+   if(HoldLatched >= 0 && HoldLatched != HoldFront)
+      rmpeg1_video_release(Video, HoldLatched);
+   HoldLatched = -1;
+
    if(!FrameValid || !FrameMem)
    {
-      if(luma)   *luma   = NULL;
-      if(width)  *width  = 0;
-      if(height) *height = 0;
+      if(luma)       *luma       = NULL;
+      if(luma_pitch) *luma_pitch = 0;
+      if(width)      *width      = 0;
+      if(height)     *height     = 0;
       return NULL;
    }
 
-   RGBLatched = RGBFront;
-   YLatched   = YFront;
+   RGBLatched  = RGBFront;
+   HoldLatched = HoldFront;
+   PicLatched  = PicFront;
 
-   if(luma)   *luma   = FrameY[YLatched];
-   if(width)  *width  = FrameW;
-   if(height) *height = FrameH;
+   if(luma)       *luma       = PicLatched.y;
+   if(luma_pitch) *luma_pitch = PicLatched.y_stride;
+   if(width)      *width      = FrameW;
+   if(height)     *height     = FrameH;
 
    return FrameRGB[RGBLatched];
 }
@@ -2825,6 +2944,7 @@ void MPEG_StateAction(StateMem *sm, const unsigned load, const bool data_only)
    {
       SFVAR(Present),
       SFVAR(AuthState),
+      SFVAR(CardOn),
 
       SFVAR(IntFlags),
       SFVAR(IntMask),
@@ -2931,6 +3051,7 @@ void MPEG_StateAction(StateMem *sm, const unsigned load, const bool data_only)
       SFVAR(SeqHdr),
       SFVAR(SeqHdrFill),
       SFVAR(SyncWait),
+      SFVAR(ASyncWait),
       SFVAR(SeqEndPending),
       SFVAR(AEndPending),
       SFVAR(AEndBytes),
@@ -2940,6 +3061,14 @@ void MPEG_StateAction(StateMem *sm, const unsigned load, const bool data_only)
 
       SFEND
    };
+
+   /* A state that does not say the card is on holds a card that is
+      off, and audio that has not waited for a picture. */
+   if(load)
+   {
+      CardOn    = false;
+      ASyncWait = 0;
+   }
 
    MDFNSS_StateAction(sm, load, data_only, StateRegs, "MPEG", true);
 

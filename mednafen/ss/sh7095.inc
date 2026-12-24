@@ -120,6 +120,8 @@ static void SH7095_OnChipRegWrite_u32(SH7095* z, uint32_t A, uint32_t V);
 static uint8_t  SH7095_Cache_ReadDataArray_u8 (SH7095* z, uint32_t A);
 static uint16_t SH7095_Cache_ReadDataArray_u16(SH7095* z, uint32_t A);
 static uint32_t SH7095_Cache_ReadDataArray_u32(SH7095* z, uint32_t A);
+
+#include "sh7095_sci.inc"
 static uint32_t SH7095_Cache_ReadAddressArray (SH7095* z, uint32_t A);
 static void SH7095_DIVU_S32_S32(SH7095* z);
 static void SH7095_DIVU_S64_S32(SH7095* z);
@@ -138,6 +140,8 @@ static void SH7095_DoIDIF_INLINE_C1_I0(SH7095* z);
 static void SH7095_DoIDIF_INLINE_C1_I1(SH7095* z);
 MDFN_HIDE void SH7095_DoIDIF_NI_C0_I0(SH7095* z);   /* exported: sh7095_jit handlers call it */
 static void SH7095_DoIDIF_NI_C0_I1(SH7095* z);
+static sscpu_timestamp_t SH7095_DoIDIF_TS_C0_I0(SH7095* z, sscpu_timestamp_t ts);
+static sscpu_timestamp_t SH7095_DoIDIF_TS_C0_I1(SH7095* z, sscpu_timestamp_t ts);
 static void SH7095_DoIDIF_NI_C1_I0(SH7095* z);
 static void SH7095_DoIDIF_NI_C1_I1(SH7095* z);
 static void SH7095_ExtBusWrite_INLINE_SP0_u8(SH7095* z, uint32_t A, uint8_t V);
@@ -263,6 +267,11 @@ static void SH7095_RecalcMRWFP_0(SH7095* z)
  }
  #undef MAHL_
  #undef MAHL
+
+ if(z == &CPU[0])
+  z->MemReadInlineHit = (z->CCR & SH7095_CCR_CE) && !z->EIC_Setting && !z->CBH_Setting;
+ else
+  z->MemReadInlineHit = (z->CCR & SH7095_CCR_CE) && !(!z->EIC_Setting && z->CBH_Setting);
 }
 
 static void SH7095_RecalcMRWFP_1_7(SH7095* z)
@@ -540,6 +549,12 @@ void SH7095_AdjustTS(SH7095* z, int32_t delta)
  z->FRT.lastts += delta;
 
 #define ATSD(v) v = ((sscpu_timestamp_t)(-1000000) > (sscpu_timestamp_t)(v + (delta)) ? (sscpu_timestamp_t)(-1000000) : (sscpu_timestamp_t)(v + (delta)))
+ /* Floored like the others: an idle port's tx_end otherwise sinks a frame's
+  * cycles every frame, until it wraps, and a state load clamps it -- so a run
+  * that loaded a state and one that did not held different values, and the
+  * whole-state hash told them apart. */
+ ATSD(z->SCI.tx_end);
+ ATSD(z->SCI.poll_ts);
  ATSD(z->DMA_Timestamp);
  ATSD(z->DMA_SGEndTimestamp);
 
@@ -563,7 +578,8 @@ void SH7095_AdjustTS(SH7095* z, int32_t delta)
 // de=1, dme=1, te=0, nmif=0, ae=0
 static INLINE bool SH7095_DMA_RunCond(SH7095* z, unsigned ch)
 {
- return ((z->DMAOR & 0x07) == 0x01) && ((z->DMACH[ch].CHCR & 0x03) == 0x01);
+ /* ...and, for a channel the SCI paces (DRCR RXI/TXI), a request asserted. */
+ return ((z->DMAOR & 0x07) == 0x01) && ((z->DMACH[ch].CHCR & 0x03) == 0x01) && SH7095_SCI_DMARequest(z, ch);
 }
 
 static bool SH7095_DMA_InBurst(SH7095* z)
@@ -611,8 +627,17 @@ static INLINE void SH7095_DMA_DoTransfer(SH7095* z, unsigned ch)
 	{
 	 uint8_t buffer;
 
-	 buffer = SH7095_BSC_BusRead_u8(z, sar & 0x07FFFFFF, false, &z->DMA_Timestamp);
-	 SH7095_BSC_BusWrite_u8(z, dar & 0x07FFFFFF, buffer, false, &z->DMA_Timestamp);
+	 /* FFFFFE00-05 is the SCI, which a channel it paces reads (RDR) or writes
+	  * (TDR). Masked to the external bus it would miss the port entirely. */
+	 if(sci_enabled && (sar & 0xFFFFFFF8) == 0xFFFFFE00 && (sar & 7) < 6)
+	  buffer = SH7095_SCI_DMARead(z, sar & 7);
+	 else
+	  buffer = SH7095_BSC_BusRead_u8(z, sar & 0x07FFFFFF, false, &z->DMA_Timestamp);
+
+	 if(sci_enabled && (dar & 0xFFFFFFF8) == 0xFFFFFE00 && (dar & 7) < 6)
+	  SH7095_SCI_DMAWrite(z, dar & 7, buffer);
+	 else
+	  SH7095_BSC_BusWrite_u8(z, dar & 0x07FFFFFF, buffer, false, &z->DMA_Timestamp);
 
 	 sar += ainc[0][sm];
  	 dar += ainc[0][dm];
@@ -878,6 +903,45 @@ static INLINE void SH7095_FRT_ClockFRC(SH7095* z)
  SH7095_FRT_CheckOCR(z);
 }
 
+/* n ticks of SH7095_FRT_ClockFRC at once.  A tick does anything besides
+ * FRC++ only when the new FRC is 0 (overflow), OCRA or OCRB, so jump
+ * straight to the next such value, give it that tick's effects exactly
+ * as SH7095_FRT_ClockFRC does (overflow, then the compare matches,
+ * including the OCRA clear), and go on from there.  The FRC counts
+ * every 8, 32 or 128 cycles, so tick by tick this was a loop of tens of
+ * iterations at every FRT/WDT update. */
+static INLINE void SH7095_FRT_ClockFRCN(SH7095* z, uint32_t n)
+{
+ while(n)
+ {
+  const uint32_t frc = z->FRT.FRC;
+  uint32_t d = 0x10000 - frc;                              /* ticks to the wrap to 0 */
+  const uint32_t da = ((uint32_t)(z->FRT.OCR[0] - frc - 1) & 0xFFFF) + 1;
+  const uint32_t db = ((uint32_t)(z->FRT.OCR[1] - frc - 1) & 0xFFFF) + 1;
+  if(da < d) d = da;
+  if(db < d) d = db;
+
+  if(n < d)
+  {
+   z->FRT.FRC = (uint16_t)(frc + n);
+   return;
+  }
+
+  z->FRT.FRC = (uint16_t)(frc + d);
+  n -= d;
+  if(!z->FRT.FRC)
+  {
+   if(!(z->FRT.FTCSR & 0x02))
+   {
+    z->FRT.FTCSR |= 0x02;	// OVF
+    z->FRT.FTCSRM |= 0x02;
+    SH7095_RecalcPendingIntPEX(z);
+   }
+  }
+  SH7095_FRT_CheckOCR(z);
+ }
+}
+
 static const uint8_t wdt_cstab[8] = { 1, /**/ 6, 7, 8, 9, 10, /**/ 12, 13 };
 
 //
@@ -912,6 +976,8 @@ static void SH7095_FRT_WDT_Recalc_NET(SH7095* z)
   if((wdt_rt) < rt) rt = (wdt_rt);
  }
 
+ rt = SH7095_SCI_NextRT(z, rt);
+
  assert(rt > 0);
 
  z->FRT_WDT_NextTS = z->timestamp + rt;
@@ -925,6 +991,8 @@ static void SH7095_FRT_WDT_Update(SH7095* z)
 
  z->FRT.lastts = z->timestamp;
 
+ SH7095_SCI_Update(z);
+
  //
  //
  //
@@ -936,10 +1004,12 @@ static void SH7095_FRT_WDT_Update(SH7095* z)
   const uint32_t frt_clockshift = 3 + ((z->FRT.TCR & 0x3) << 1);	// /8, /32, /128, count at falling edge
   uint32_t divided_clocks = (z->FRT_WDT_ClockDivider >> frt_clockshift) - (PreAddCD >> frt_clockshift);
 
-  while(divided_clocks-- > 0)
-  {
+#ifndef SS_SCHED_REFERENCE
+  SH7095_FRT_ClockFRCN(z, divided_clocks);
+#else
+  while(divided_clocks-- > 0)   /* tools/sched_exactness_test.sh: tick by tick */
    SH7095_FRT_ClockFRC(z);
-  }
+#endif
  }
 
  // z->WDT:
@@ -1174,6 +1244,9 @@ static void SH7095_SCI_Reset(SH7095* z)
  //
  z->SCI.RSR = 0x00;
  z->SCI.TSR = 0x00;
+ z->SCI.tx_state = SH7095_SCI_TX_IDLE;
+ z->SCI.tx_end = z->timestamp;
+ z->SCI.poll_ts = z->timestamp;
 
  SH7095_RecalcPendingIntPEX(z);
 }
@@ -1332,6 +1405,12 @@ static NO_INLINE MDFN_HOT void SH7095_OnChipRegWrite_u8(SH7095* z, uint32_t A, u
   switch(A & 0xFF)
   {
    default:
+	break;
+
+   /* SCI: SMR, BRR, SCR, TDR, SSR, RDR */
+   case 0x00: case 0x01: case 0x02: case 0x03: case 0x04: case 0x05:
+	if(sci_enabled)
+	 SH7095_SCI_WriteReg(z, A & 0xFF, V);
 	break;
 
    //
@@ -2377,6 +2456,11 @@ static INLINE uint8_t SH7095_OnChipRegRead_INLINE_u8(SH7095* z, uint32_t A)
   switch(Am)
   {
    default:
+	break;
+
+   case 0x00: case 0x01: case 0x02: case 0x03: case 0x04: case 0x05:
+	if(sci_enabled)
+	 ret = SH7095_SCI_ReadReg(z, Am);
 	break;
 
    //
@@ -4546,6 +4630,19 @@ static INLINE uint8_t SH7095_GetPendingInt(SH7095* z, uint8_t* vecnum_out)
  //
  //
  //
+ {
+  unsigned sci_vec;
+
+  if(SH7095_SCI_PendingInt(z, &sci_vec))
+  {
+   if((tmp_ipr = ((z->IPRB >> 12) & 0xF)) > ipr)
+   {
+    ipr = tmp_ipr;
+    vecnum = sci_vec;
+   }
+  }
+ }
+
  const uint32_t frt_ip_tmp = (z->FRT.FTCSR & z->FRT.TIER & 0x8E);
  if(frt_ip_tmp && (tmp_ipr = ((z->IPRB >> 8) & 0xF)) > ipr)
  {
@@ -4851,9 +4948,22 @@ do {										\
  }										\
  else										\
  {										\
-  if(IntPreventNext) SH7095_DoIDIF_NI_C0_I1(z);						\
-  else               SH7095_DoIDIF_NI_C0_I0(z);						\
+  if(IntPreventNext) z->timestamp = SH7095_DoIDIF_TS_C0_I1(z, z->timestamp);		\
+  else               z->timestamp = SH7095_DoIDIF_TS_C0_I0(z, z->timestamp);		\
  }										\
+} while(0)
+
+/* An op's first DoIDIF: nothing has moved the timestamp since the step
+ * read it, so the read is the step's own (step_ts), kept in a register
+ * across the dispatch. */
+#define DoIDIF_FIRST(IntPreventNext)						\
+do {										\
+ if(EmulateICache)								\
+  DoIDIF(IntPreventNext);							\
+ else if(IntPreventNext)							\
+  z->timestamp = SH7095_DoIDIF_TS_C0_I1(z, step_ts);				\
+ else										\
+  z->timestamp = SH7095_DoIDIF_TS_C0_I0(z, step_ts);				\
 } while(0)
 
 #define OnChipRegRead(T, A)							\
@@ -4878,12 +4988,45 @@ do {                                                                            
   else                    { if(which) ExtBusWrite_NI_w1_SP0_u32(A, V); else ExtBusWrite_NI_w0_SP0_u32(A, V); }      \
 } while(0)
 
+/* A data read that hits the data cache in region 0, served without the
+ * call through MRFP*: exactly what C_MemReadRT_w*_nf_cf_u*_r0_e1_i0/im1
+ * do on a hit (MemRead, IsInstr <= 0): MA_until, the tag match, the LRU
+ * update, the data.  Anything else -- another region, a misaligned
+ * address, a miss, the cache-bypass hack or slave-call variants -- goes
+ * to the handler, which redoes the MA_until max (idempotent). */
+#define SH7095_DEFINE_MEMREAD_CACHEHIT(T, bits)                                          \
+static FORCE_INLINE bool SH7095_MemRead_CacheHit_u##bits(SH7095* z, const uint32_t A, T* v) \
+{                                                                                        \
+ uint32_t cset;                                                                          \
+ int way;                                                                                \
+ if(((A >> 29) | (A & (sizeof(T) - 1))) || !z->MemReadInlineHit)                        \
+  return false;                                                                          \
+ cset = (A >> 4) & 0x3F;                                                                 \
+ way = SH7095_Cache_FindWay(z->CacheTags[cset], A & (0x7FFFF << 10));                   \
+ if(way < 0)                                                                             \
+  return false;                                                                          \
+ if((z->timestamp + 1) > z->MA_until) z->MA_until = (z->timestamp + 1);                 \
+ z->Cache_LRU[cset] = (z->Cache_LRU[cset] & LRU_Update_Tab[way].AND) | LRU_Update_Tab[way].OR; \
+ *v = *(T*)&z->CacheData[cset][way][NE32ASU8_IDX_ADJ(T, A & 0x0F)];                      \
+ return true;                                                                            \
+}
+SH7095_DEFINE_MEMREAD_CACHEHIT(uint8_t, 8)
+SH7095_DEFINE_MEMREAD_CACHEHIT(uint16_t, 16)
+SH7095_DEFINE_MEMREAD_CACHEHIT(uint32_t, 32)
+#undef SH7095_DEFINE_MEMREAD_CACHEHIT
+
+#ifdef SS_SCHED_REFERENCE   /* tools/sched_exactness_test.sh: every read through the handlers */
+ #define SH7095_MEMREAD_HIT(bits, a, v) false
+#else
+ #define SH7095_MEMREAD_HIT(bits, a, v) SH7095_MemRead_CacheHit_u##bits(z, (a), (v))
+#endif
+
 #define MemReadInstr(A, outval) { outval = (z->MRFPI[(A) >> 29](A)); }
-#define MemRead8(A, outval) { outval = (z->MRFP8[(A) >> 29](A)); }
-#define MemRead16(A, outval) { outval = (z->MRFP16[(A) >> 29](A)); }
-#define MemRead32(A, outval) { outval = (z->MRFP32[(A) >> 29](A)); }
-#define MemRead16_I(A, outval) { outval = (z->MRFP16_I[(A) >> 29](A)); }
-#define MemRead32_I(A, outval) { outval = (z->MRFP32_I[(A) >> 29](A)); }
+#define MemRead8(A, outval) { const uint32_t mr_a_ = (A); uint8_t mr_v_; if(SH7095_MEMREAD_HIT(8, mr_a_, &mr_v_)) outval = mr_v_; else outval = (z->MRFP8[mr_a_ >> 29](mr_a_)); }
+#define MemRead16(A, outval) { const uint32_t mr_a_ = (A); uint16_t mr_v_; if(SH7095_MEMREAD_HIT(16, mr_a_, &mr_v_)) outval = mr_v_; else outval = (z->MRFP16[mr_a_ >> 29](mr_a_)); }
+#define MemRead32(A, outval) { const uint32_t mr_a_ = (A); uint32_t mr_v_; if(SH7095_MEMREAD_HIT(32, mr_a_, &mr_v_)) outval = mr_v_; else outval = (z->MRFP32[mr_a_ >> 29](mr_a_)); }
+#define MemRead16_I(A, outval) { const uint32_t mr_a_ = (A); uint16_t mr_v_; if(SH7095_MEMREAD_HIT(16, mr_a_, &mr_v_)) outval = mr_v_; else outval = (z->MRFP16_I[mr_a_ >> 29](mr_a_)); }
+#define MemRead32_I(A, outval) { const uint32_t mr_a_ = (A); uint32_t mr_v_; if(SH7095_MEMREAD_HIT(32, mr_a_, &mr_v_)) outval = mr_v_; else outval = (z->MRFP32_I[mr_a_ >> 29](mr_a_)); }
 
 #define MemWrite8(A, V) z->MWFP8[(A) >> 29]((A), (V));
 #define MemWrite16(A, V) z->MWFP16[(A) >> 29]((A), (V));
@@ -4914,6 +5057,29 @@ static INLINE void SH7095_DoIDIF_INLINE_C1_I1(SH7095* z)
 {
  const bool EmulateICache = true;
  DoIDIF_MACRO(true);
+}
+
+/* DoIDIF without the instruction cache, on a timestamp that is passed
+ * in and returned instead of read from and written to the CPU: the same
+ * decode, fetch timing and fetch as DoIDIF_MACRO, with the timestamp
+ * kept in a register across the call. */
+#define SH7095_DOIDIF_TS_BODY(IntPreventNext)						\
+ DoID(IntPreventNext);									\
+ if(ts < (z->MA_until - ((int32_t)(z->PC & 0x2) << 28)))				\
+  ts = z->MA_until;									\
+ z->Pipe_IF = *(uint16_t*)(SH7095_FastMap[z->PC >> SH7095_EXT_MAP_GRAN_BITS] + z->PC);	\
+ if(MDFN_UNLIKELY((int32_t)z->PC < 0))							\
+  z->Pipe_IF = SH7095_Cache_ReadDataArray_u16(z, z->PC);				\
+ return ts + 1;
+
+static NO_INLINE MDFN_HOT sscpu_timestamp_t SH7095_DoIDIF_TS_C0_I0(SH7095* z, sscpu_timestamp_t ts)
+{
+ SH7095_DOIDIF_TS_BODY(false)
+}
+
+static NO_INLINE MDFN_HOT sscpu_timestamp_t SH7095_DoIDIF_TS_C0_I1(SH7095* z, sscpu_timestamp_t ts)
+{
+ SH7095_DOIDIF_TS_BODY(true)
 }
 
 MDFN_HIDE NO_INLINE MDFN_HOT void SH7095_DoIDIF_NI_C0_I0(SH7095* z)
@@ -4957,6 +5123,8 @@ FORCE_INLINE void SH7095_Step_w0_C0(SH7095* z)
  const uint32_t instr = (uint16_t)z->Pipe_ID;
  const unsigned instr_nyb1 = (instr >> 4) & 0xF;
  const unsigned instr_nyb2 = (instr >> 8) & 0xF;
+ const sscpu_timestamp_t step_ts = z->timestamp;   /* see DoIDIF_FIRST */
+ (void)step_ts;
 // asm volatile("":: "a"(instr_nyb1), "d"(instr_nyb2));
  //
  #include "sh7095_ops.inc"
@@ -5143,6 +5311,8 @@ FORCE_INLINE void SH7095_Step_w0_C1(SH7095* z)
  const uint32_t instr = (uint16_t)z->Pipe_ID;
  const unsigned instr_nyb1 = (instr >> 4) & 0xF;
  const unsigned instr_nyb2 = (instr >> 8) & 0xF;
+ const sscpu_timestamp_t step_ts = z->timestamp;   /* see DoIDIF_FIRST */
+ (void)step_ts;
  //
  #include "sh7095_ops.inc"
  //
@@ -5163,6 +5333,8 @@ FORCE_INLINE void SH7095_Step_w1_C0(SH7095* z)
  const uint32_t instr = (uint16_t)z->Pipe_ID;
  const unsigned instr_nyb1 = (instr >> 4) & 0xF;
  const unsigned instr_nyb2 = (instr >> 8) & 0xF;
+ const sscpu_timestamp_t step_ts = z->timestamp;   /* see DoIDIF_FIRST */
+ (void)step_ts;
  //
  #include "sh7095_ops.inc"
  //
@@ -5170,6 +5342,7 @@ FORCE_INLINE void SH7095_Step_w1_C0(SH7095* z)
 
 #undef CHECK_EXIT_RESUME
 #undef DoIDIF
+#undef DoIDIF_FIRST
 #undef OnChipRegRead
 #undef ExtBusRead
 #undef ExtBusWrite
@@ -5195,6 +5368,7 @@ FORCE_INLINE void SH7095_Step_w1_C0(SH7095* z)
 #endif
 
 #define DoIDIF(IntPreventNext) DoIDIF_MACRO(IntPreventNext)
+#define DoIDIF_FIRST(IntPreventNext) DoIDIF_MACRO(IntPreventNext)
 
 #define OnChipRegRead(T, A)							\
         ( (sizeof(T) == 1) ? (T)OnChipRegRead_NI_u8(A)				\
@@ -5296,6 +5470,7 @@ NO_CLONE NO_INLINE MDFN_HOT void SH7095_RunSlaveUntil(SH7095* z, const sscpu_tim
  #pragma GCC pop_options
 #endif
 #undef DoIDIF
+#undef DoIDIF_FIRST
 #undef OnChipRegRead
 #undef ExtBusRead
 #undef ExtBusWrite
@@ -5464,6 +5639,9 @@ void SH7095_StateAction(SH7095* z, StateMem* sm, const unsigned load, const bool
 
   SFVARN(z->SCI.RSR, "SCI.RSR"),
   SFVARN(z->SCI.TSR, "SCI.TSR"),
+  SFVARN(z->SCI.tx_state, "SCI.tx_state"),
+  SFVARN(z->SCI.tx_end, "SCI.tx_end"),
+  SFVARN(z->SCI.poll_ts, "SCI.poll_ts"),
 
   SFVARN(z->ExtHalt,    "ExtHalt"),
   SFVARN(z->ExtHaltDMA, "ExtHaltDMA"),
@@ -5642,6 +5820,11 @@ void SH7095_PostStateLoad(SH7095* z, const unsigned state_version, const bool re
    * below cannot dangle. */
   z->timestamp = (z->timestamp < -1000000) ? -1000000 : (z->timestamp > 1000000) ? 1000000 : z->timestamp;
   z->FRT.lastts = (z->FRT.lastts < -1000000) ? -1000000 : (z->FRT.lastts > 1000000) ? 1000000 : z->FRT.lastts;
+  z->SCI.tx_end = (z->SCI.tx_end < -1000000) ? -1000000 : (z->SCI.tx_end > 1000000) ? 1000000 : z->SCI.tx_end;
+  /* Saved, not reset: when the link driver next meets the bus is part of the
+   * machine, and a load that moved it moved FRT_WDT_NextTS with it. */
+  z->SCI.poll_ts = (z->SCI.poll_ts < -1000000) ? -1000000 : (z->SCI.poll_ts > 1000000) ? 1000000 : z->SCI.poll_ts;
+  if(z->SCI.tx_state > SH7095_SCI_TX_CLOCKING_RX) z->SCI.tx_state = SH7095_SCI_TX_IDLE;
   z->DMA_Timestamp = (z->DMA_Timestamp < -1000000) ? -1000000 : (z->DMA_Timestamp > 1000000) ? 1000000 : z->DMA_Timestamp;
   z->DMA_SGEndTimestamp = (z->DMA_SGEndTimestamp < -1000000) ? -1000000 : (z->DMA_SGEndTimestamp > 1000000) ? 1000000 : z->DMA_SGEndTimestamp;
 

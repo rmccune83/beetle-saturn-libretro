@@ -13,6 +13,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
 parser = argparse.ArgumentParser(description=__doc__)
@@ -90,6 +91,18 @@ with tempfile.TemporaryDirectory(prefix='saturn-tests-') as directory:
     renderer = compile_test('renderer_thread_test',
                             [p for p in objects if Path(p).name != 'vdp2_render.o'])
     run([str(renderer)], timeout=60)
+    uclip = compile_test('vdp1_user_clip_test',
+                         [p for p in objects if Path(p).name != 'vdp1.o'])
+    run([str(uclip)], timeout=60)
+    stv_load = compile_test('stv_rom_load_test', objects)
+    stv_roms = scratch / 'stv_roms'
+    stv_roms.mkdir()
+    run([str(stv_load), 'write', str(stv_roms)], timeout=60)
+    with zipfile.ZipFile(scratch / 'stv_roms.zip', 'w') as za:
+        for rom in sorted(stv_roms.iterdir()):
+            kind = zipfile.ZIP_STORED if rom.name in ('le.2', 'prg.13') else zipfile.ZIP_DEFLATED
+            za.write(rom, rom.name, compress_type=kind)
+    run([str(stv_load), 'check', str(stv_roms), str(scratch / 'stv_roms.zip')], timeout=60)
     io = compile_test('io_codec_test',
                      [p for p in objects if Path(p).name != 'CDAccess_CHD.o'])
     fixtures = scratch / 'fixtures'

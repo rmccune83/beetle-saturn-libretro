@@ -106,6 +106,19 @@ struct STVGameInfo
  uint32_t crypt_key;
 };
 
+/* Where CART_STV_Init reads a game's ROM files from: read_rom fills dst
+ * with the first `size` bytes of ROM file `fname`, or fails.  view_rom,
+ * if set, lends those bytes where they already sit in memory (a mapped
+ * file, a stored zip entry) or returns NULL, and unview_rom releases
+ * what it lent through *hold. */
+struct STVROMSource
+{
+ bool (*read_rom)(void* ctx, const char* fname, uint8_t* dst, uint32_t size);
+ const uint8_t* (*view_rom)(void* ctx, const char* fname, uint32_t size, void** hold);
+ void (*unview_rom)(void* ctx, void* hold);
+ void* ctx;
+};
+
 #ifdef __cplusplus
 }
 #endif

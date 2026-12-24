@@ -74,6 +74,7 @@ typedef struct
  const uintptr_t* fmap;  /* SH7095_FastMap, for blocks' live fetch */
  const uint8_t* opid;    /* op-id table, for blocks' live fetch (R15 carries the op byte in blocks) */
  uint8_t self_write;    /* a block stored into its own address range */
+ const void* mid_target;  /* block code to jump to after a block's mid-entry prologue */
 } SH2JitEnv;
 static SH2JitEnv g_env;
 #define E(field) ((int32_t)offsetof(SH2JitEnv, field))
@@ -1063,9 +1064,11 @@ static bool g_body_touches_memory;
 
 /* Where the instruction's fetch goes relative to its body, set by
  * compile_body for the caller: most ops prefetch (BEGIN_OP); the
- * system/control register moves fetch afterwards with the interrupt bit
- * masked (BEGIN_OP_DLYIDIF + PART_OP_INTDIS); the long multiplies adjust
- * MA/MM before a normal prefetch, which compile_body emits itself. */
+ * control register moves and the PR forms of STS.L and LDS.L fetch
+ * afterwards with the interrupt bit masked (BEGIN_OP_DLYIDIF +
+ * PART_OP_INTDIS); the long multiplies, MAC.L, MAC.W, STS and LDS, and
+ * the MACH and MACL forms of STS.L and LDS.L have their fetch inside the
+ * body, which compile_body emits itself. */
 typedef enum { FETCH_BEFORE = 0, FETCH_AFTER_INTDIS = 1, FETCH_EMITTED_BY_BODY = 2 } FetchPlacement;
 static FetchPlacement g_fetch_placement;
 static void (*g_fetch_emitter)(void);          /* used by FETCH_EMITTED_BY_BODY */
@@ -1076,31 +1079,75 @@ static void (*g_fetch_emitter)(void);          /* used by FETCH_EMITTED_BY_BODY 
 #define SYSREG_OFF(i) (O(SysRegs) + 4 * (int32_t)(i))
 #define CTRLREG_OFF(i) (O(CtrlRegs) + 4 * (int32_t)(i))
 
-/* MUL.L / DMULS / DMULU pre-fetch timing:
- *   timestamp++; MA_until = max(MA_until, MM_until, timestamp + 1); MM_until = MA_until + 4 */
-static void emit_mul32_timing_then_fetch(void)
+/* PART_OP_INTDIS at its place inside a body (FETCH_EMITTED_BY_BODY) */
+static void emit_fetch_intdis_in_body(void)
 {
- ts_add_imm(1);
- x86_mov_rm(g_cg, EAX, M_Z(O(MA_until)));
- x86_mov_rm(g_cg, ECX, M_Z(O(MM_until)));
- x86_alu_rr(g_cg, X86_CMP, EAX, ECX); x86_cmov(g_cg, X86_CC_L, EAX, ECX);
- ts_load(ECX); x86_alu_ri(g_cg, X86_ADD, ECX, 1);
- x86_alu_rr(g_cg, X86_CMP, EAX, ECX); x86_cmov(g_cg, X86_CC_L, EAX, ECX);
- x86_mov_mr(g_cg, M_Z(O(MA_until)), EAX);
- x86_alu_ri(g_cg, X86_ADD, EAX, 4);
- x86_mov_mr(g_cg, M_Z(O(MM_until)), EAX);
+ g_fetch_int_prevent = true;
  g_fetch_emitter();
+ g_fetch_int_prevent = false;
 }
 
-/* MULS.W / MULU.W post-fetch timing: MA_until = max(MA_until, MM_until, ts + 1); MM_until = MA_until + 2 */
-static void emit_mul16_timing(void)
+/* MULT_MA_CHECK(): MA_until = max(MA_until + 1, MM_until, timestamp + 1).  Leaves MA_until in EAX. */
+static void emit_mult_ma_check(void)
 {
  x86_mov_rm(g_cg, EAX, M_Z(O(MA_until)));
+ x86_alu_ri(g_cg, X86_ADD, EAX, 1);
  x86_mov_rm(g_cg, ECX, M_Z(O(MM_until)));
  x86_alu_rr(g_cg, X86_CMP, EAX, ECX); x86_cmov(g_cg, X86_CC_L, EAX, ECX);
  ts_load(ECX); x86_alu_ri(g_cg, X86_ADD, ECX, 1);
  x86_alu_rr(g_cg, X86_CMP, EAX, ECX); x86_cmov(g_cg, X86_CC_L, EAX, ECX);
  x86_mov_mr(g_cg, M_Z(O(MA_until)), EAX);
+}
+
+/* MULT_MA_STAGE(): MA_until = max(MA_until + 1, timestamp + 1).  Clobbers EAX and ECX. */
+static void emit_mult_ma_stage(void)
+{
+ x86_mov_rm(g_cg, EAX, M_Z(O(MA_until)));
+ x86_alu_ri(g_cg, X86_ADD, EAX, 1);
+ ts_load(ECX); x86_alu_ri(g_cg, X86_ADD, ECX, 1);
+ x86_alu_rr(g_cg, X86_CMP, EAX, ECX); x86_cmov(g_cg, X86_CC_L, EAX, ECX);
+ x86_mov_mr(g_cg, M_Z(O(MA_until)), EAX);
+}
+
+/* The multiplier's start: MA_until = max(MA_until, MM_until); MM_until = MA_until + states */
+static void emit_mult_start(int32_t states)
+{
+ x86_mov_rm(g_cg, EAX, M_Z(O(MA_until)));
+ x86_mov_rm(g_cg, ECX, M_Z(O(MM_until)));
+ x86_alu_rr(g_cg, X86_CMP, EAX, ECX); x86_cmov(g_cg, X86_CC_L, EAX, ECX);
+ x86_mov_mr(g_cg, M_Z(O(MA_until)), EAX);
+ x86_alu_ri(g_cg, X86_ADD, EAX, states);
+ x86_mov_mr(g_cg, M_Z(O(MM_until)), EAX);
+}
+
+/* MAC.L / MAC.W with SR.S clear: MAC += RAX, the product, sign-extended to
+ * 64 bits.  MACH and MACL sit next to each other (MACH first), so the pair
+ * is one 64-bit load and store, rotated into MACH:MACL order and back. */
+static void emit_mac64_add_rax(void)
+{
+ x86_mov_rm64(g_cg, EDX, M_Z(O(MACH)));
+ x86_shift_ri64(g_cg, 1 /* ROR */, EDX, 32);
+ x86_alu_rr64(g_cg, X86_ADD, EAX, EDX);
+ x86_shift_ri64(g_cg, 1 /* ROR */, EAX, 32);
+ x86_mov_mr64(g_cg, M_Z(O(MACH)), EAX);
+}
+
+/* MUL.L / DMULS / DMULU timing, the fetch between the two MA stages:
+ *   timestamp++; MULT_MA_STAGE; fetch; MULT_MA_STAGE;
+ *   MA_until = max(MA_until, MM_until); MM_until = MA_until + 4 */
+static void emit_mul32_timing_around_fetch(void)
+{
+ ts_add_imm(1);
+ emit_mult_ma_stage();
+ g_fetch_emitter();
+ emit_mult_ma_stage();
+ emit_mult_start(4);
+}
+
+/* MULS.W / MULU.W post-fetch timing: MULT_MA_CHECK; MM_until = MA_until + 2 */
+static void emit_mul16_timing(void)
+{
+ emit_mult_ma_check();
  x86_alu_ri(g_cg, X86_ADD, EAX, 2);
  x86_mov_mr(g_cg, M_Z(O(MM_until)), EAX);
 }
@@ -1131,23 +1178,53 @@ static bool compile_sys(uint32_t instr)
      * on the master but diverges when the slave runs it (Daytona USA's
      * race demo, frames 1221-1250); until that is traced the chain leaves
      * MAC.L to the interpreter. */
-    /* read m0 from R[m], R[m] += 4, read m1 from R[n], R[n] += 4 -- in that
-     * order (n == m reads the incremented address); operands parked in the
-     * interpreter's own resume fields, arithmetic in the C helper. */
+    /* timestamp++, read m0 from R[m], R[m] += 4, the fetch, read m1 from
+     * R[n], R[n] += 4 -- in that order (n == m reads the incremented
+     * address), then the multiplier's start; m0 parked in the
+     * interpreter's own resume field across the fetch and the second read. */
+    ts_add_imm(1);
+    emit_mult_ma_stage();
     x86_mov_rm(g_cg, EAX, M_Z(O_R(m))); emit_mem_read(MEM_32, false); x86_mov_mr(g_cg, M_Z(O(Resume_MAC_L_m0)), EAX);
     x86_alu_mi32(g_cg, X86_ADD, M_Z(O_R(m)), 4);
-    x86_mov_rm(g_cg, EAX, M_Z(O_R(n))); emit_mem_read(MEM_32, false); x86_mov_mr(g_cg, M_Z(O(Resume_MAC_L_m1)), EAX);
+    g_fetch_emitter();
+    emit_mult_ma_stage();
+    x86_mov_rm(g_cg, EAX, M_Z(O_R(n))); emit_mem_read(MEM_32, false);
     x86_alu_mi32(g_cg, X86_ADD, M_Z(O_R(n)), 4);
-    emit_call_z((const void*)&SH7095_JIT_MACL_Arith);
-    ts_add_imm(1);
-    g_body_touches_memory = true; return true;
+    {
+     /* S clear: the product and the sum inline, m1 straight from the read;
+      * S set (saturation): m1 parked too and the C helper. */
+     x86_label sat, done;
+     x86_label_init(&sat); x86_label_init(&done);
+     x86_test_mi8(g_cg, M_Z(O(SR)), 0x02); x86_jcc(g_cg, X86_CC_NE, &sat);
+     x86_movsxd_rr(g_cg, EAX, EAX); x86_movsxd_rm(g_cg, ECX, M_Z(O(Resume_MAC_L_m0))); x86_imul_rr64(g_cg, EAX, ECX);
+     emit_mac64_add_rax();
+     x86_jmp(g_cg, &done);
+     x86_label_bind(g_cg, &sat);
+     x86_mov_mr(g_cg, M_Z(O(Resume_MAC_L_m1)), EAX);
+     emit_call_z((const void*)&SH7095_JIT_MACL_Arith);
+     x86_label_bind(g_cg, &done);
+    }
+    emit_mult_start(4);
+    g_fetch_placement = FETCH_EMITTED_BY_BODY; g_body_touches_memory = true; return true;
    }
-   if(instr == 0x0028) { x86_mov_mi32(g_cg, M_Z(O(MACH)), 0); x86_mov_mi32(g_cg, M_Z(O(MACL)), 0); return true; }   /* CLRMAC */
+   if(instr == 0x0028)                                                                                                  /* CLRMAC */
+   {
+    emit_mult_ma_check();
+    x86_mov_mi32(g_cg, M_Z(O(MACH)), 0); x86_mov_mi32(g_cg, M_Z(O(MACL)), 0); return true;
+   }
    if(instr == 0x0019) { x86_alu_mi32(g_cg, X86_AND, M_Z(O(SR)), ~(SR_Q | SR_M | SR_T)); return true; }               /* DIV0U */
    if((instr & 0xFF) == 0x0A || (instr & 0xFF) == 0x1A || (instr & 0xFF) == 0x2A)                                     /* STS MACH/MACL/PR,Rn */
    {
+    /* the fetch first; MACH and MACL wait for the multiplier and write back like a load */
+    emit_fetch_intdis_in_body();
+    if(sri < 2)
+    {
+     emit_mult_ma_check();
+     x86_alu_ri(g_cg, X86_ADD, EAX, 1);
+     x86_mov_mr(g_cg, M_Z(O_WB(n)), EAX);
+    }
     x86_mov_rm(g_cg, EAX, M_Z(SYSREG_OFF(sri))); x86_mov_mr(g_cg, M_Z(O_R(n)), EAX);
-    g_fetch_placement = FETCH_AFTER_INTDIS; return true;
+    g_fetch_placement = FETCH_EMITTED_BY_BODY; return true;
    }
    if((instr & 0xFF) == 0x02 || (instr & 0xFF) == 0x12 || (instr & 0xFF) == 0x22)                                     /* STC SR/GBR/VBR,Rn */
    {
@@ -1156,7 +1233,7 @@ static bool compile_sys(uint32_t instr)
    }
    if(low == 0x7)                                                                                                       /* MUL.L Rm,Rn */
    {
-    emit_mul32_timing_then_fetch();
+    emit_mul32_timing_around_fetch();
     x86_mov_rm(g_cg, EAX, M_Z(O_R(n))); x86_imul_rm(g_cg, EAX, M_Z(O_R(m))); x86_mov_mr(g_cg, M_Z(O(MACL)), EAX);
     g_fetch_placement = FETCH_EMITTED_BY_BODY; return true;
    }
@@ -1175,6 +1252,7 @@ static bool compile_sys(uint32_t instr)
    }
    if(low == 0xE || low == 0xF)                                                                                         /* MULU.W / MULS.W */
    {
+    emit_wb_check(n); emit_wb_check(m);
     emit_mul16_timing();
     if(low == 0xF) { x86_movsx_rm16(g_cg, EAX, M_Z(O_R(n))); x86_movsx_rm16(g_cg, ECX, M_Z(O_R(m))); }
     else           { x86_movzx_rm16(g_cg, EAX, M_Z(O_R(n))); x86_movzx_rm16(g_cg, ECX, M_Z(O_R(m))); }
@@ -1223,7 +1301,7 @@ static bool compile_sys(uint32_t instr)
      return true;
     }
     case 0x5: case 0xD:                                                                                                /* DMULU.L / DMULS.L */
-     emit_mul32_timing_then_fetch();
+     emit_mul32_timing_around_fetch();
      x86_mov_rm(g_cg, EAX, M_Z(O_R(n)));
      if(low == 0xD) { x86_movsxd_rr(g_cg, EAX, EAX); x86_movsxd_rm(g_cg, ECX, M_Z(O_R(m))); x86_imul_rr64(g_cg, EAX, ECX); }
      else           { x86_mov_rm(g_cg, ECX, M_Z(O_R(m))); x86_imul_rr64(g_cg, EAX, ECX); }   /* both zero-extended: unsigned product fits */
@@ -1252,33 +1330,59 @@ static bool compile_sys(uint32_t instr)
   case 0x4:
    if(low == 0xF)                                                                                                       /* MAC.W @Rm+,@Rn+ */
    {
+    /* as MAC.L, with the multiplier busy for 2 states */
+    ts_add_imm(1);
+    emit_mult_ma_stage();
     x86_mov_rm(g_cg, EAX, M_Z(O_R(m))); emit_mem_read(MEM_16, false); x86_mov_mr16(g_cg, M_Z(O(Resume_MAC_W_m0)), EAX);
     x86_alu_mi32(g_cg, X86_ADD, M_Z(O_R(m)), 2);
-    x86_mov_rm(g_cg, EAX, M_Z(O_R(n))); emit_mem_read(MEM_16, false); x86_mov_mr16(g_cg, M_Z(O(Resume_MAC_W_m1)), EAX);
+    g_fetch_emitter();
+    emit_mult_ma_stage();
+    x86_mov_rm(g_cg, EAX, M_Z(O_R(n))); emit_mem_read(MEM_16, false);
     x86_alu_mi32(g_cg, X86_ADD, M_Z(O_R(n)), 2);
-    emit_call_z((const void*)&SH7095_JIT_MACW_Arith);
-    ts_add_imm(1);
-    g_body_touches_memory = true; return true;
+    {
+     /* as MAC.L: S clear inline, S set (the 32-bit saturating form) in C */
+     x86_label sat, done;
+     x86_label_init(&sat); x86_label_init(&done);
+     x86_test_mi8(g_cg, M_Z(O(SR)), 0x02); x86_jcc(g_cg, X86_CC_NE, &sat);
+     x86_movsx_rr16(g_cg, ECX, EAX); x86_movsxd_rr(g_cg, ECX, ECX);
+     x86_movsx_rm16(g_cg, EAX, M_Z(O(Resume_MAC_W_m0))); x86_movsxd_rr(g_cg, EAX, EAX);
+     x86_imul_rr64(g_cg, EAX, ECX);
+     emit_mac64_add_rax();
+     x86_jmp(g_cg, &done);
+     x86_label_bind(g_cg, &sat);
+     x86_mov_mr16(g_cg, M_Z(O(Resume_MAC_W_m1)), EAX);
+     emit_call_z((const void*)&SH7095_JIT_MACW_Arith);
+     x86_label_bind(g_cg, &done);
+    }
+    emit_mult_start(2);
+    g_fetch_placement = FETCH_EMITTED_BY_BODY; g_body_touches_memory = true; return true;
    }
    if((instr & 0xFF) == 0x0A || (instr & 0xFF) == 0x1A || (instr & 0xFF) == 0x2A)                                     /* LDS Rm,MACH/MACL/PR */
    {
+    /* the fetch first; MACH and MACL wait for the multiplier */
+    emit_fetch_intdis_in_body();
+    if(sri < 2) emit_mult_ma_check();
     x86_mov_rm(g_cg, EAX, M_Z(O_R(n))); x86_mov_mr(g_cg, M_Z(SYSREG_OFF(sri)), EAX);
-    g_fetch_placement = FETCH_AFTER_INTDIS; return true;
+    g_fetch_placement = FETCH_EMITTED_BY_BODY; return true;
    }
    if((instr & 0xFF) == 0x02 || (instr & 0xFF) == 0x12 || (instr & 0xFF) == 0x22)                                     /* STS.L MACH/MACL/PR,@-Rn */
    {
+    /* MACH and MACL: the fetch, the wait for the multiplier, then the write.  PR: the write, then the fetch. */
+    if(sri < 2) { emit_fetch_intdis_in_body(); emit_mult_ma_check(); }
     x86_mov_rm(g_cg, EDX, M_Z(SYSREG_OFF(sri)));
     x86_mov_rm(g_cg, EAX, M_Z(O_R(n))); x86_alu_ri(g_cg, X86_SUB, EAX, 4); x86_mov_mr(g_cg, M_Z(O_R(n)), EAX);
     emit_mem_write(MEM_32);
-    g_fetch_placement = FETCH_AFTER_INTDIS; g_body_touches_memory = true; return true;
+    g_fetch_placement = (sri < 2) ? FETCH_EMITTED_BY_BODY : FETCH_AFTER_INTDIS; g_body_touches_memory = true; return true;
    }
    if((instr & 0xFF) == 0x06 || (instr & 0xFF) == 0x16 || (instr & 0xFF) == 0x26)                                     /* LDS.L @Rm+,MACH/MACL/PR */
    {
+    /* MACH and MACL: the fetch, the wait for the multiplier, then the read.  PR: the read, then the fetch. */
+    if(sri < 2) { emit_fetch_intdis_in_body(); emit_mult_ma_check(); }
     x86_mov_rm(g_cg, EAX, M_Z(O_R(n)));
     x86_alu_mi32(g_cg, X86_ADD, M_Z(O_R(n)), 4);
     emit_mem_read(MEM_32, false);
     x86_mov_mr(g_cg, M_Z(SYSREG_OFF(sri)), EAX);
-    g_fetch_placement = FETCH_AFTER_INTDIS; g_body_touches_memory = true; return true;
+    g_fetch_placement = (sri < 2) ? FETCH_EMITTED_BY_BODY : FETCH_AFTER_INTDIS; g_body_touches_memory = true; return true;
    }
    return false;
   case 0x6:
@@ -1495,8 +1599,18 @@ static bool compile_body(uint32_t instr)
 #define BLK_MAX_INSTR   24
 #define BLK_TABLE_BITS  15
 #define BLK_TABLE_SIZE  (1u << BLK_TABLE_BITS)
+/* The table is 4-way set associative: a block lives in one of the 4
+ * ways of the set its address hashes to.  A direct-mapped table under
+ * an xor-fold hash put hot blocks 256 KiB apart in the same slot; they
+ * evicted each other on every visit (600 recompiles each in a minute of
+ * the BIOS menu), and the recompiles filled the code segment until it
+ * was flushed wholesale, again and again. */
+#define BLK_WAYS        4
+#define BLK_SET_BITS    (BLK_TABLE_BITS - 2)
+#define BLK_SETS        (1u << BLK_SET_BITS)
+#define BLK_HASH_MUL    0x9E3779B1u
 
-typedef struct
+typedef struct Block_s
 {
  uint32_t addr;            /* address of the first instruction; 0 = empty */
  uint32_t nwords;          /* instructions in the block */
@@ -1504,6 +1618,22 @@ typedef struct
  uint16_t words[BLK_MAX_INSTR + 2];
  void (*code)(struct SH7095*);
  void* chain_entry;        /* validation stub + head, for direct jumps from other blocks (NULL: not chainable) */
+ /* Entry partway through (x86-64).  An exit at an event deadline or an
+  * FRT/WDT check leaves the PC inside a block; compiling a new block at
+  * every such address made the BIOS menu compile 21,000 blocks for
+  * 15,000 distinct starts.  mid_code is a second prologue that sets up
+  * what the head's does and jumps to g_env.mid_target; entry_off[i] is
+  * instruction i's code offset from code (0: no entry there). */
+ void (*mid_code)(struct SH7095*);
+ uint16_t entry_off[BLK_MAX_INSTR];
+ uint32_t gen;             /* changes on every compile into this way */
+ /* An alias: addr resumes inside alias_host's code at instruction
+  * alias_idx, valid while alias_host still holds generation alias_gen.
+  * code, chain_entry stay NULL and nvalid 0, so nothing else takes it
+  * for a block. */
+ struct Block_s* alias_host;
+ uint32_t alias_gen;
+ uint8_t alias_idx;
 } Block;
 
 /* Pending direct jumps to blocks not compiled yet: rel32 sites that
@@ -1515,22 +1645,52 @@ static LinkSite g_links[LINK_MAX];
 static unsigned g_nlinks;
 
 static Block g_blk[BLK_TABLE_SIZE];
+static uint8_t g_blk_victim[BLK_SETS];   /* next way to replace in each set once all are taken */
+static uint32_t g_blk_gen;
 static x86_codegen* g_blk_cg = NULL;     /* blocks' own code segment; flushed wholesale when full */
 #define BLK_CODE_BYTES ((size_t)32 << 20)
 static unsigned g_blk_max = BLK_MAX_INSTR;   /* SH2JIT_BLKMAX env overrides (diagnostic) */
 uint64_t SH2JIT_BlockStats[4];   /* entries, compiles, validations failed, uncompilable */
 
-static uint32_t blk_hash(uint32_t addr)
+/* First way of addr's set (multiplicative hash of the halfword index;
+ * emit_dynamic_link computes the same). */
+static uint32_t blk_set_base(uint32_t addr)
 {
- uint32_t h = addr >> 1;
- h ^= h >> BLK_TABLE_BITS; h ^= h >> (2 * BLK_TABLE_BITS);
- return h & (BLK_TABLE_SIZE - 1);
+ return (((addr >> 1) * BLK_HASH_MUL) >> (32 - BLK_SET_BITS)) * BLK_WAYS;
+}
+
+/* The way holding addr, compiled or marked uncompilable; NULL if none. */
+static Block* blk_lookup(uint32_t addr)
+{
+ Block* set = &g_blk[blk_set_base(addr)];
+ unsigned w;
+ for(w = 0; w < BLK_WAYS; w++)
+  if(set[w].addr == addr)
+   return &set[w];
+ return NULL;
+}
+
+/* A way to (re)use for addr: an empty one, else the set's next victim,
+ * never `keep` (the block an alias is being made for). */
+static Block* blk_claim(uint32_t addr, const Block* keep)
+{
+ const uint32_t base = blk_set_base(addr);
+ Block* set = &g_blk[base];
+ unsigned w;
+ for(w = 0; w < BLK_WAYS; w++)
+  if(!set[w].addr)
+   return &set[w];
+ w = g_blk_victim[base / BLK_WAYS];
+ if(&set[w] == keep)
+  w = (w + 1) & (BLK_WAYS - 1);
+ g_blk_victim[base / BLK_WAYS] = (uint8_t)((w + 1) & (BLK_WAYS - 1));
+ return &set[w];
 }
 
 static Block* find_block(uint32_t addr)
 {
- Block* b = &g_blk[blk_hash(addr)];
- return (b->addr == addr && b->code) ? b : NULL;
+ Block* b = blk_lookup(addr);
+ return (b && b->code) ? b : NULL;
 }
 
 /* Host pointer of a guest code word through the FastMap (static for the
@@ -1566,16 +1726,36 @@ static void emit_dynamic_link(x86_label* exit)
  x86_mov_rm(g_cg, EAX, M_Z(O(PC)));
  x86_alu_ri(g_cg, X86_SUB, EAX, 4);                  /* addr */
  x86_mov_rr(g_cg, EDX, EAX);
- /* blk_hash: h = addr >> 1; h ^= h >> BITS; h ^= h >> 2*BITS; h &= mask */
+ /* blk_set_base: ((addr >> 1) * MUL) >> (32 - SET_BITS), times the
+  * set's size in bytes, then the ways in order */
  x86_shift_ri(g_cg, X86_SHR, EDX, 1);
- x86_mov_rr(g_cg, ECX, EDX); x86_shift_ri(g_cg, X86_SHR, ECX, BLK_TABLE_BITS); x86_alu_rr(g_cg, X86_XOR, EDX, ECX);
- x86_mov_rr(g_cg, ECX, EDX); x86_shift_ri(g_cg, X86_SHR, ECX, 2 * BLK_TABLE_BITS); x86_alu_rr(g_cg, X86_XOR, EDX, ECX);
- x86_alu_ri(g_cg, X86_AND, EDX, BLK_TABLE_SIZE - 1);
+ x86_imul_ri(g_cg, EDX, EDX, (int32_t)BLK_HASH_MUL);
+ x86_shift_ri(g_cg, X86_SHR, EDX, 32 - BLK_SET_BITS);
  x86_mov_ri64(g_cg, X86_R8, (uint64_t)(uintptr_t)g_blk);
- x86_imul_ri(g_cg, EDX, EDX, (int32_t)sizeof(Block));
- x86_alu_rr64(g_cg, X86_ADD, X86_R8, EDX);           /* &g_blk[h] */
- x86_alu_rm(g_cg, X86_CMP, EAX, X86_R8, X86_NOIDX, 0, (int32_t)offsetof(Block, addr));
- x86_jcc(g_cg, X86_CC_NE, exit);
+ x86_imul_ri(g_cg, EDX, EDX, (int32_t)(sizeof(Block) * BLK_WAYS));
+ x86_alu_rr64(g_cg, X86_ADD, X86_R8, EDX);           /* &g_blk[set * BLK_WAYS] */
+ {
+  x86_label found; unsigned w;
+  x86_label_init(&found);
+  for(w = 0; w < BLK_WAYS; w++)
+  {
+   x86_alu_rm(g_cg, X86_CMP, EAX, X86_R8, X86_NOIDX, 0, (int32_t)(w * sizeof(Block) + offsetof(Block, addr)));
+   if(w + 1 < BLK_WAYS)
+   {
+    x86_label next; x86_label_init(&next);
+    x86_jcc(g_cg, X86_CC_NE, &next);
+    if(w) x86_alu_ri64(g_cg, X86_ADD, X86_R8, (int32_t)(w * sizeof(Block)));
+    x86_jmp(g_cg, &found);
+    x86_label_bind(g_cg, &next);
+   }
+   else
+   {
+    x86_jcc(g_cg, X86_CC_NE, exit);
+    x86_alu_ri64(g_cg, X86_ADD, X86_R8, (int32_t)(w * sizeof(Block)));
+   }
+  }
+  x86_label_bind(g_cg, &found);
+ }
  x86_mov_rm64(g_cg, EAX, X86_R8, X86_NOIDX, 0, (int32_t)offsetof(Block, chain_entry));
  x86_alu_rr64(g_cg, X86_OR, EAX, EAX);
  x86_jcc(g_cg, X86_CC_E, exit);
@@ -1814,6 +1994,10 @@ static bool compile_block(Block* b)
  g_cg = g_blk_cg;
  g_in_block = true;
  x86_label_init(&exit); x86_label_init(&head);
+ memset(b->entry_off, 0, sizeof b->entry_off);
+ b->mid_code = NULL;
+ b->alias_host = NULL;
+ b->gen = ++g_blk_gen;
  start = x86_codegen_wptr(g_cg);
  emit_entry_frame();
 #if X86EMIT_64
@@ -1892,6 +2076,17 @@ static bool compile_block(Block* b)
     break;
    }
   }
+#if X86EMIT_64
+  /* An instruction boundary with the PC where the head's contract puts
+   * it for this instruction: entering here with the head's pins is
+   * entering the block here (pre-instruction checks come next). */
+  if(i > 0 && g_pc_known && g_pc_value == pc_at_body)
+  {
+   const size_t off = (size_t)((uint8_t*)instr_start - (uint8_t*)start);
+   if(off <= 0xFFFF)
+    b->entry_off[i] = (uint16_t)off;
+  }
+#endif
   emit_pre_instr(&exit);
   if(is_branch_word(w))
   {
@@ -1958,10 +2153,22 @@ static bool compile_block(Block* b)
     * Run the slot here, folding the head's words, then loop. */
    {
     const uint16_t slot = b->words[i + 1];
-    bool sp; g_blk_self_write_check = false;
-    { void* pr = x86_codegen_wptr(g_cg); sp = !is_branch_word(slot) && compile_body(slot); x86_codegen_set_wptr(g_cg, pr); }
+    /* Probe the slot as each ending will emit it.  The JMP/JSR/RTS and
+     * other-target endings run it with a live fetch and MOV.B off (the
+     * target could be a CMP/EQ or TST the interpreter fuses with it);
+     * the loop ending folds the head, so MOV.B is allowed unless the
+     * head is one.  Probing once with whatever g_blk_allow_movb the
+     * instruction before left behind let a MOV.B slot pass the probe and
+     * then compile to nothing at emission: its load was skipped. */
+    const bool loop_allow_movb = !((b->words[0] & 0xFF00) == 0x8800 || (b->words[0] & 0xFF00) == 0xC800);
+    bool sp, sp_loop; g_blk_self_write_check = false;
+    { void* pr = x86_codegen_wptr(g_cg);
+      g_blk_allow_movb = false;
+      sp = !is_branch_word(slot) && compile_body(slot); x86_codegen_set_wptr(g_cg, pr);
+      g_blk_allow_movb = loop_allow_movb;
+      sp_loop = !is_branch_word(slot) && compile_body(slot); x86_codegen_set_wptr(g_cg, pr); }
     g_blk_self_write_check = true;
-    { static int noloop = -1; if(noloop < 0) noloop = getenv("SH2JIT_NOLOOP") != NULL; if(noloop) sp = false; }
+    { static int noloop = -1; if(noloop < 0) noloop = getenv("SH2JIT_NOLOOP") != NULL; if(noloop) sp = sp_loop = false; }
     /* which delayed-branch ending applies (one slot copy per block, not three) */
     {
      const unsigned top = w >> 12;
@@ -2026,7 +2233,7 @@ static bool compile_block(Block* b)
       x86_label_bind(g_cg, &no);
      }
     }
-    if(sp && g_fetch_placement == FETCH_BEFORE && g_end_selfloop)
+    if(sp_loop && g_fetch_placement == FETCH_BEFORE && g_end_selfloop)
     {
      x86_label not_loop; x86_label_init(&not_loop);
      x86_mov_rm(g_cg, EAX, M_Z(O(PC)));
@@ -2037,7 +2244,7 @@ static bool compile_block(Block* b)
      x86_mov_rm(g_cg, PIN_OPID, M_Z(O(Pipe_ID))); x86_shift_ri(g_cg, X86_SHR, PIN_OPID, 24);
 #endif
      emit_pre_instr(&exit);
-     g_blk_allow_movb = !((b->words[0] & 0xFF00) == 0x8800 || (b->words[0] & 0xFF00) == 0xC800);
+     g_blk_allow_movb = loop_allow_movb;
      emit_folded_fetch(b->addr + 2, b->words[0], b->words[1]);   /* PC at slot body = head + 2 */
      compile_body(slot);
      emit_pc_advance();
@@ -2153,10 +2360,30 @@ static bool compile_block(Block* b)
  x86_alu_ri64(g_cg, X86_ADD, ESP, 8); x86_pop(g_cg, PIN_TS);
 #endif
  x86_jmp_abs(g_cg, g_exit_stub);
+#if X86EMIT_64
+ {
+  /* Mid-entry prologue: the head's, then a jump to g_env.mid_target. */
+  void* mid = x86_codegen_wptr(g_cg);
+  emit_entry_frame();
+  x86_push(g_cg, PIN_TS); x86_alu_ri64(g_cg, X86_SUB, ESP, 8);
+  x86_mov_rm(g_cg, PIN_TS, M_Z(O(timestamp)));
+  emit_deadline_load();
+  emit_env_ptr(S0, E(mem_ts));
+  x86_mov_rm(g_cg, PIN_MEMTS, S0, X86_NOIDX, 0, 0);
+  x86_mov_rm(g_cg, PIN_OPID, M_Z(O(Pipe_ID)));
+  x86_shift_ri(g_cg, X86_SHR, PIN_OPID, 24);
+  emit_env_base(S0);
+  x86_mov_rm64(g_cg, EAX, S0, X86_NOIDX, 0, E(mid_target));
+  x86_jmp_r(g_cg, EAX);
+  b->mid_code = (void (*)(struct SH7095*))mid;
+ }
+#endif
  if(!ok || x86_codegen_overflowed(g_cg))
  {
   x86_codegen_set_wptr(g_cg, start);
   b->chain_entry = NULL;
+  b->mid_code = NULL;
+  memset(b->entry_off, 0, sizeof b->entry_off);
   g_cg = saved_cg;
   return false;
  }
@@ -2190,6 +2417,26 @@ static bool compile_block(Block* b)
 /* Entry: called when the slave is off and Pipe_ID marks an ordinary
  * instruction.  Runs a block from the current position; returns false
  * when none can be compiled here (caller runs one step otherwise). */
+/* Run alias a (see Block) if its host is still the block it was made
+ * for and the host's words from the entry on still match memory and the
+ * pipeline, as the head entry checks them; false otherwise. */
+static bool blk_run_alias(struct SH7095* z, const Block* a, uint16_t w0, uint16_t w1)
+{
+ const Block* h = a->alias_host;
+ const uint32_t k = a->alias_idx;
+ uint32_t i;
+ if(h->gen != a->alias_gen || !h->code || !h->mid_code || h->alias_host || h->addr != a->addr - k * 2 || k >= h->nwords)
+  return false;
+ if(h->words[k] != w0 || h->words[k + 1] != w1)
+  return false;
+ for(i = k; i < h->nvalid; i++)
+  if(guest_word(h->addr + i * 2) != h->words[i])
+   return false;
+ g_env.mid_target = (const uint8_t*)h->code + h->entry_off[k];
+ h->mid_code(z);
+ return true;
+}
+
 bool SH2JIT_RunBlock(struct SH7095* z)
 {
  const uint32_t addr = z->PC - 4;
@@ -2197,11 +2444,40 @@ bool SH2JIT_RunBlock(struct SH7095* z)
  Block* b;
  uint32_t i;
  if((int32_t)addr < 0) return false;
- b = &g_blk[blk_hash(addr)];
+ b = blk_lookup(addr);
  SH2JIT_BlockStats[0]++;
- if(b->addr == addr && !b->code && b->nvalid == 1 && b->words[0] == w0 && guest_word(addr) == w0)
+ if(b && b->alias_host)
+ {
+  if(blk_run_alias(z, b, w0, w1))
+   return true;
+  b->alias_host = NULL;                         /* stale or not valid now: reuse the way */
+  b->addr = 0;
+  b = NULL;
+ }
+ if(b && !b->code && b->nvalid == 1 && b->words[0] == w0 && guest_word(addr) == w0)
   return false;                                 /* known uncompilable here */
- if(b->addr == addr && b->code)
+ if(!b)
+ {
+  /* Inside a compiled block?  Resume there instead of compiling. */
+  uint32_t k;
+  for(k = 1; k < BLK_MAX_INSTR; k++)
+  {
+   Block* h = blk_lookup(addr - k * 2);
+   if(h && h->code && !h->alias_host && h->mid_code && k < h->nwords && h->entry_off[k])
+   {
+    Block* a = blk_claim(addr, h);
+    a->addr = addr; a->code = NULL; a->chain_entry = NULL; a->mid_code = NULL;
+    a->nwords = 0; a->nvalid = 0;
+    a->alias_host = h; a->alias_gen = h->gen; a->alias_idx = (uint8_t)k;
+    if(blk_run_alias(z, a, w0, w1))
+     return true;
+    a->alias_host = NULL; a->addr = 0;
+    break;
+   }
+  }
+  b = blk_claim(addr, NULL);
+ }
+ else if(b->code)
  {
   /* validate against memory (code may have been rewritten or reloaded) */
   for(i = 0; i < b->nvalid; i++)
@@ -2282,6 +2558,7 @@ bool SH2JIT_RunBlock(struct SH7095* z)
 void SH2JIT_InvalidateBlocks(void)
 {
  memset(g_blk, 0, sizeof g_blk);
+ memset(g_blk_victim, 0, sizeof g_blk_victim);
  g_nlinks = 0;
 }
 
