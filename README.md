@@ -13,7 +13,7 @@ This repository builds one core, Beetle Saturn HW (`mednafen_saturn_hw_libretro`
 
 ## What the HW core adds
 
-**GPU VDP1 renderer (experimental).** With *VDP1 Renderer* set to OpenGL, sprites and polygons are drawn on the GPU by the VDP1's own rules. The core makes its own offscreen OpenGL 3.3 context (WGL on Windows, EGL on Linux), so the frontend's video driver doesn't matter. The software renderer still decides everything the emulated system can see, so save states are the same with either renderer. If OpenGL can't start, the core falls back to software.
+**GPU VDP1 renderer (experimental).** With *VDP1 Renderer* set to OpenGL, sprites and polygons are drawn on the GPU by the VDP1's own rules. The core makes its own offscreen OpenGL context (3.3 with WGL on Windows and EGL on Linux, OpenGL ES 3.0 with EAGL on iOS), so the frontend's video driver doesn't matter. The software renderer still decides everything the emulated system can see, so save states are the same with either renderer. If OpenGL can't start, the core falls back to software.
 
 **Enlarged output (*VDP1 Resolution*, 2x to 8x).** Sprites and polygons are drawn N times larger in each direction, and the VDP2 layers are enlarged to match. The output is N times the normal size. The light-gun crosshair is drawn at the same scale. Horizontal blend is not applied above 1x.
 
@@ -134,6 +134,7 @@ The GPU renderer options (these take effect when a game loads):
 Build on the machine you will run the core on.
 
 - `make HAVE_VDP1_HWR=1` gives `mednafen_saturn_hw_libretro.so`. On Windows, `make platform=win HAVE_VDP1_HWR=1` in an MSYS2 MINGW64 shell gives the `.dll`.
+- iOS (experimental): on a Mac with Xcode, `make platform=ios-arm64 HAVE_VDP1_HWR=1` gives `mednafen_saturn_hw_libretro_ios.dylib`. It is built without the JITs (`WANT_JIT=0`), which iOS doesn't let an app run.
 - Run `make clean` first if you change `HAVE_VDP1_HWR` between builds. Objects are built in the source tree, and make does not notice the flag changed.
 - Installer for Batocera (maintainers): `tools/batocera/build_release.sh` builds the release files in a fresh clone, from Linux x86_64.
 
@@ -142,7 +143,12 @@ Build on the machine you will run the core on.
 - `python3 tools/check_lockfree.py`: builds the core and runs the thread, CD and CHD/ZIP I/O checks.
 - `sh tools/mapped_readahead_test.sh`, `sh tools/save_writer_test.sh`: read-ahead and save writer.
 - `sh tools/deinterlacer_test.sh`: the deinterlacer, needs no game.
-- `VDP1_HWR_SYSDIR=<folder with the BIOS> sh tools/vdp1_hwr_test.sh 3000`: the renderer against software, on the HW core. Takes minutes. Check 8 also needs an interlaced game, through `VDP1_HWR_INTERLACED_GAME`.
+- `VDP1_HWR_SYSDIR=<folder with the BIOS> sh tools/vdp1_hwr_test.sh 3000`: the renderer against software, on the HW core. Takes minutes. Check 8 also needs an interlaced game, through `VDP1_HWR_INTERLACED_GAME`. With `MDFN_SS_VDP1_HWR_GLES=1` it runs on OpenGL ES 3.0, the way iOS does.
+- `sh tools/vdp1_hwr_lifecycle_test.sh`: the renderer when the app goes to the background at the worst moments, as on iOS, and its OpenGL ES 3.0 shaders. Needs no GPU, game or BIOS.
+- On an iOS device, by hand, with logging to a file at level *Info*:
+  1. *VDP1 Renderer* OpenGL at 1x: play a few minutes, close the content. The log must have `VDP1 hardware renderer: OpenGL (Apple ... GPU ...)` and end in `mismatched pixels=0`.
+  2. At 2x or more: leave the app while playing and come back, several times; once also right after choosing a game, and once right after closing it. Also pull down the Control Centre while a game is loading: the app is inactive then, not in the background, and the log must not say that the renderer stopped. The app must still be there, and sprites must be enlarged again soon after coming back.
+  3. Close the content, open a game with another core, then one with this core again.
 - `sh tools/batocera/install_test.sh`: the Batocera installer and updater, against a fake Batocera root.
 - `tools/headless_runner.c` is a small frontend for running games without a window. Its options are listed at the top of the file.
 

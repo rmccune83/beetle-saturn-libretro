@@ -53,7 +53,7 @@ NEED_TREMOR = 1
 NEED_BPP = 32
 NEED_DEINTERLACER = 1
 NEED_THREADING = 1
-# HAVE_VDP1_HWR=1: the VDP1 GPU renderer (Linux and Windows), built as a
+# HAVE_VDP1_HWR=1: the VDP1 GPU renderer (Linux, Windows and iOS), built as a
 # core of its own, "Beetle Saturn HW", which installs beside the plain one.
 HAVE_VDP1_HWR ?= 0
 CORE_DEFINE :=
@@ -148,6 +148,12 @@ else ifneq (,$(findstring ios,$(platform)))
    ifeq ($(HAVE_OPENGL),1)
       GL_LIB := -framework OpenGLES
    endif
+   ifeq ($(HAVE_VDP1_HWR),1)
+      # Weak, so the core still loads (and renders in software) without it.
+      GL_LIB := -weak_framework OpenGLES -framework Foundation -framework UIKit
+   endif
+   # Apps can't make memory executable without an entitlement.
+   WANT_JIT ?= 0
    ifeq ($(platform), ios-arm64)
      CC = cc -arch arm64 -isysroot $(IOSSDK)
      CXX = c++ -arch arm64 -isysroot $(IOSSDK)
@@ -421,7 +427,7 @@ ifeq ($(NO_GCC),1)
    WARNINGS :=
 endif
 
-OBJECTS := $(SOURCES_CXX:.cpp=.o) $(SOURCES_C:.c=.o)
+OBJECTS := $(SOURCES_CXX:.cpp=.o) $(SOURCES_C:.c=.o) $(SOURCES_OBJC:.m=.o)
 DEPS    := $(OBJECTS:.o=.d)
 
 all: $(TARGET)
@@ -527,6 +533,12 @@ endif
 %.o: %.c
 	@if [ $(SILENT) -ne 1 ]; then\
 		$(if $@, $(shell echo echo CC $<),);\
+	fi
+	$(CC) -c $(OBJOUT)$@ $< $(CFLAGS)
+
+%.o: %.m
+	@if [ $(SILENT) -ne 1 ]; then\
+		$(if $@, $(shell echo echo OBJC $<),);\
 	fi
 	$(CC) -c $(OBJOUT)$@ $< $(CFLAGS)
 

@@ -26,6 +26,7 @@ SHADERS = [
     ("vdp1_hwr_line_fs", "vdp1_hwr_line.frag.glsl"),
     ("vdp1_hwr_tri_vs", "vdp1_hwr_tri.vert.glsl"),
     ("vdp1_hwr_tri_fs", "vdp1_hwr_tri.frag.glsl"),
+    ("vdp1_hwr_upload_fs", "vdp1_hwr_upload.frag.glsl"),
     ("vdp1_hwr_output_vs", "vdp1_hwr_output.vert.glsl"),
     ("vdp1_hwr_output_fs", "vdp1_hwr_output.frag.glsl"),
 ]

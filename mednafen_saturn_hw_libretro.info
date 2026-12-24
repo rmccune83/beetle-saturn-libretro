@@ -46,4 +46,4 @@ firmware3_path = "mpr-19367-mx.ic1"
 firmware3_opt = "true"
 notes = "(!) sega_101.bin (md5): 85ec9ca47d8f6807718151cbcca8b964|(!) mpr-17933.bin (md5): 3240872c70984b6cbfda1586cab68dbe|(!) mpr-18811-mx.ic1 (md5): 255113ba943c92a54facd25a10fd780c|(!) mpr-19367-mx.ic1 (md5): 1cd19988d1d72a3e7caa0b73234c96b4"
 
-description = "Beetle Saturn with an optional GPU renderer for the VDP1 (OpenGL 3.3, Linux and Windows). The software renderer stays authoritative for everything the emulated system sees; the GPU renderer draws the same sprites and polygons by the VDP1's own rules, for higher internal resolutions. Experimental."
+description = "Beetle Saturn with an optional GPU renderer for the VDP1 (OpenGL 3.3 on Linux and Windows, OpenGL ES 3.0 on iOS). The software renderer stays authoritative for everything the emulated system sees; the GPU renderer draws the same sprites and polygons by the VDP1's own rules, for higher internal resolutions. Experimental."

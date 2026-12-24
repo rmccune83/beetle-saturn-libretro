@@ -816,6 +816,21 @@ static const char* const vdp1_hwr_tri_fs[] =
  NULL
 };
 
+static const char* const vdp1_hwr_upload_fs[] =
+{
+ "#version 330 core\n",
+ "// Enlarges what has been copied from the software framebuffer.  Drawn rather than done with glBlitFramebuffer(), which\n",
+ "// crashes in the iOS simulator's renderer when it has to enlarge integers.\n",
+ "uniform usampler2D uUp;\n",
+ "uniform int uScale;\n",
+ "layout(location = 0) out uvec4 oOut;\n",
+ "void main()\n",
+ "{\n",
+ " oOut = texelFetch(uUp, ivec2(gl_FragCoord.xy) / uScale, 0);\n",
+ "}\n",
+ NULL
+};
+
 static const char* const vdp1_hwr_output_vs[] =
 {
  "#version 330 core\n",
@@ -835,7 +850,8 @@ static const char* const vdp1_hwr_output_fs[] =
  "uniform int uMask;\n",
  "uniform int uEpoch;\n",
  "#ifdef PACKED\n",
- "// Output copy for display: two words per texel, read back as bytes(GL_BGRA order), which drivers handle fastest.\n",
+ "// Output copy for display: two words per texel, read back as bytes: in GL_BGRA order, which drivers handle fastest, or\n",
+ "// in GL_RGBA order in OpenGL ES, which has no other.\n",
  "layout(location = 0) out vec4 oPacked;\n",
  "#else\n",
  "layout(location = 0) out uvec4 oOut;\n",
@@ -1005,8 +1021,12 @@ static const char* const vdp1_hwr_output_fs[] =
  "  w1 = OutPix(ivec2(p.x * 2 + 1, p.y)).r;\n",
  " }\n",
  "\n",
- " // Memory order of GL_BGRA: B, G, R, A = low and high byte of w0, low and high byte of w1.\n",
+ " // In memory: low and high byte of w0, low and high byte of w1.\n",
+ "#ifdef GL_ES\n",
+ " oPacked = vec4(float(w0 & 0xFFu), float(w0 >> 8), float(w1 & 0xFFu), float(w1 >> 8)) * (1.0 / 255.0);\n",
+ "#else\n",
  " oPacked = vec4(float(w1 & 0xFFu), float(w0 >> 8), float(w0 & 0xFFu), float(w1 >> 8)) * (1.0 / 255.0);\n",
+ "#endif\n",
  "#else\n",
  " oOut = OutPix(p);\n",
  "#endif\n",

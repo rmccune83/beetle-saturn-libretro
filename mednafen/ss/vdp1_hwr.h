@@ -46,7 +46,8 @@ extern bool VDP1_HWR_Active;
 /*
  * Call from the thread that loads the game, after VDP1_Init().  If the
  * hardware renderer can't be brought up, a warning is logged and
- * VDP1_HWR_Active stays false.
+ * VDP1_HWR_Active stays false.  In the background (iOS), it becomes true,
+ * and there are no enlarged copies until the app is in the foreground.
  *
  * scale: 1 to only compare against the software renderer.  More than 1 to
  * draw that many times larger in each direction and make the result
